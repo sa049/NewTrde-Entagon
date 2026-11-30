@@ -5,10 +5,10 @@ description = "Entagon - AI trading bot for crypto and forex, self-hosted API + 
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
-    "uvicorn[standard]>=0.30",
+    "uvicorn>=0.30",
     "sqlalchemy>=2.0",
     "alembic>=1.13",
-    "psycopg[binary]>=3.1",
+    "psycopg>=3.1",
     "pydantic-settings>=2.4",
     "cryptography>=42",
     "typer>=0.12",
@@ -19,6 +19,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Prebuilt speedups/wheels for desktop and server installs. Android/Termux cannot build
+# uvloop and has no psycopg-binary wheel, so the core install stays portable.
+fast = ["uvicorn[standard]>=0.30", "psycopg[binary]>=3.1"]
 # Training and backtests (`entagon brain train`); the server itself runs without these.
 ml = ["xgboost>=2.0", "scikit-learn>=1.4", "pandas-ta>=0.3"]
 dev = ["pytest>=8", "email-validator>=2"]

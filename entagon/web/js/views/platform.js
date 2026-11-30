@@ -9,6 +9,7 @@ import {
   emptyState,
   envChip,
   errorState,
+  eyebrow,
   fmtMoney,
   fmtSigned,
   loadingPanel,

@@ -1,5 +1,7 @@
 from functools import lru_cache
+from typing import Any, get_args
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -7,6 +9,19 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="ENTAGON_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _blank_optional_is_unset(cls, values: Any) -> Any:
+        # A blank line in .env (`ENTAGON_MT5_LOGIN=`) means "not set", not an empty string
+        # that then fails to parse as int.
+        if not isinstance(values, dict):
+            return values
+        values = dict(values)
+        for name, field in cls.model_fields.items():
+            if values.get(name) == "" and type(None) in get_args(field.annotation):
+                values[name] = None
+        return values
 
     app_name: str = "Entagon"
     database_url: str = "postgresql+psycopg://ubuntu:ubuntu@localhost:5432/entagon"

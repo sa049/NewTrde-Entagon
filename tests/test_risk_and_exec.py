@@ -56,6 +56,16 @@ def test_plan_refuses_a_decision_without_a_stop():
     assert caught.value.code == "stop_loss_required"
 
 
+def test_plan_says_so_when_there_is_no_balance():
+    with pytest.raises(AppError) as caught:
+        risk_and_exec.plan(
+            kind=risk_and_exec.CRYPTO, symbol="BTC/USDT",
+            decision=_decision(symbol="BTC/USDT", sl=66000.0, tp=69000.0),
+            price=67500, equity=0, risk_pct=0.5,
+        )
+    assert caught.value.code == "no_balance"
+
+
 def test_paper_execution_fills_without_a_broker():
     plan = risk_and_exec.plan(
         kind=risk_and_exec.FOREX, symbol="XAUUSD", decision=_decision(),

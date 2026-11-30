@@ -785,6 +785,7 @@ textarea {
   font-size: var(--fs-1);
   letter-spacing: 0.12em;
   text-transform: uppercase;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
 }
@@ -1018,16 +1019,15 @@ textarea {
 }
 
 .control-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
   gap: var(--s3);
-  flex-wrap: wrap;
 }
 
 .control-row__label {
   display: grid;
-  gap: 2px;
+  gap: var(--s1);
 }
 
 .control-row__title {
@@ -1527,7 +1527,7 @@ textarea {
   }
 
   .topbar__eyebrow {
-    display: none;
+    letter-spacing: 0.12em;
   }
 
   .topbar__crumb {
@@ -1557,7 +1557,8 @@ textarea {
     position: static;
     z-index: 30;
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     padding-bottom: env(safe-area-inset-bottom);
     border-top: 1px solid var(--border);
     background: var(--bg-veil);
@@ -1568,12 +1569,16 @@ textarea {
     display: grid;
     justify-items: center;
     gap: 3px;
+    min-width: 0;
     min-height: var(--tabbar);
-    padding: var(--s2) var(--s1);
+    padding: var(--s2) 2px;
     color: var(--faint);
-    font-size: 0.625rem;
-    letter-spacing: 0.1em;
+    font-size: 0.5625rem;
+    letter-spacing: 0.06em;
     text-transform: uppercase;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .tab:hover {
@@ -1672,6 +1677,13 @@ textarea {
 }
 
 @media (max-width: 420px) {
+  /* Seven tabs at 390px: tighten the label so "PLATFORMS" and "SETTINGS"
+     stay inside their cell instead of running into the neighbour. */
+  .tab {
+    font-size: 0.5rem;
+    letter-spacing: 0.01em;
+  }
+
   .statband,
   .skeleton-stats {
     grid-template-columns: minmax(0, 1fr);
@@ -1719,5 +1731,144 @@ textarea {
 
   .topbar::after {
     transform: none;
+  }
+}
+
+/* --------------------------------------------------- worker passes + feed probe */
+.pass-detail {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 18ch;
+}
+
+.pass-detail li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  align-items: baseline;
+}
+
+.pass-detail .mono-note {
+  letter-spacing: 0.01em;
+  color: var(--muted);
+}
+
+.mono-note[data-tone="good"] {
+  color: var(--pos);
+  letter-spacing: 0.01em;
+}
+
+.mono-note[data-tone="bad"] {
+  color: var(--neg);
+  letter-spacing: 0.01em;
+}
+
+/* ------------------------------------------------------------------ feature board */
+.feature-group {
+  display: grid;
+  gap: var(--s3);
+  padding: var(--s4);
+}
+
+.feature-group__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s3);
+  flex-wrap: wrap;
+}
+
+.feature-group__title {
+  margin: 0;
+  color: var(--heading);
+  font-size: var(--fs-2);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.feature-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+}
+
+.feature-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--s2) var(--s4);
+  align-items: start;
+  padding: var(--s3) 0;
+  border-top: 1px solid var(--border);
+}
+
+.feature-row:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.feature-row__text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.feature-row__label {
+  color: var(--heading);
+  font-size: var(--fs-3);
+  letter-spacing: 0.03em;
+}
+
+.feature-row__detail {
+  color: var(--text);
+  font-size: var(--fs-2);
+  overflow-wrap: anywhere;
+}
+
+.feature-row__hint {
+  color: var(--faint);
+  font-size: var(--fs-1);
+  letter-spacing: 0.02em;
+  overflow-wrap: anywhere;
+}
+
+.feature-row__status {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.feature-row__status .btn {
+  min-height: 32px;
+  padding: 0 var(--s3);
+  font-size: var(--fs-1);
+}
+
+.feature-row[data-state="off"] .feature-row__label {
+  color: var(--muted);
+}
+
+.chip--on {
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+
+.chip--off {
+  border-color: var(--border);
+  color: var(--faint);
+}
+
+@media (max-width: 560px) {
+  .feature-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .feature-row__status {
+    justify-content: flex-start;
   }
 }

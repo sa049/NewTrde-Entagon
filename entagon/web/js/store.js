@@ -2,6 +2,7 @@
 
 export const store = {
   environment: "all",
+  market: "all",
   live: "connecting",
   overview: null,
   platforms: [],

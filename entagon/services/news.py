@@ -8,12 +8,13 @@ import html
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -196,3 +197,69 @@ def sync_news(db: Session) -> dict[str, Any]:
 
 def list_sources() -> list[dict[str, Any]]:
     return [{"name": f.name, "platform_id": f.platform_id, "url": f.url} for f in FEEDS]
+
+
+# Headline sentiment is a cheap keyword tally, not a model call: it answers "are the last
+# 24 hours tilted bullish or bearish" for the prompt in a fixed number of tokens.
+_BULLISH = (
+    "surge", "rally", "soar", "record high", "breakout", "bullish", "gain", "jump", "inflow",
+    "adopt", "approval", "upgrade", "beats", "rebound", "bid", "buy",
+)
+_BEARISH = (
+    "plunge", "crash", "slump", "sell-off", "selloff", "bearish", "drop", "fall", "outflow",
+    "hack", "ban", "lawsuit", "downgrade", "misses", "liquidation", "fear", "warning", "probe",
+)
+_SENTIMENT_TTL = 300.0
+_SENTIMENT_CACHE: dict[str | None, tuple[float, dict[str, Any]]] = {}
+
+
+def _score_title(title: str) -> int:
+    text = title.lower()
+    bull = sum(1 for word in _BULLISH if word in text)
+    bear = sum(1 for word in _BEARISH if word in text)
+    if bull == bear:
+        return 0
+    return 1 if bull > bear else -1
+
+
+def sentiment_line(db: Session, platform_id: str | None, now: datetime | None = None) -> dict[str, Any]:
+    """Tilted-bullish/bearish tally over the last 24h of headlines, cached for 5 minutes.
+
+    The cache is per platform, so a worker pass that analyses several symbols clones the same
+    line instead of re-reading the table, and no model tokens are spent on it.
+    """
+    import time as _time
+
+    current = now or datetime.now(timezone.utc)
+    cached = _SENTIMENT_CACHE.get(platform_id)
+    if cached and _time.monotonic() - cached[0] < _SENTIMENT_TTL:
+        return {**cached[1], "cached": True}
+
+    since = current - timedelta(hours=24)
+    query = (
+        select(NewsItem.title)
+        .where(NewsItem.published_at >= since)
+        .order_by(NewsItem.published_at.desc())
+        .limit(40)
+    )
+    if platform_id is not None:
+        query = query.where(
+            (NewsItem.platform_id == platform_id) | (NewsItem.platform_id.is_(None))
+        )
+    titles = db.scalars(query).all()
+    scores = [_score_title(title) for title in titles if isinstance(title, str)]
+    bullish = sum(1 for s in scores if s > 0)
+    bearish = sum(1 for s in scores if s < 0)
+    total = len(scores)
+    line = {
+        "window_hours": 24,
+        "headlines": total,
+        "bullish": bullish,
+        "bearish": bearish,
+        "score": round((bullish - bearish) / total, 3) if total else 0.0,
+        "label": "bullish" if bullish > bearish else ("bearish" if bearish > bullish else "mixed"),
+        "as_of": current.isoformat(),
+        "cached": False,
+    }
+    _SENTIMENT_CACHE[platform_id] = (_time.monotonic(), line)
+    return line

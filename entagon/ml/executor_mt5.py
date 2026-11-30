@@ -106,6 +106,22 @@ class MT5Executor:
             )
         return round(volume, 8)
 
+    def modify(self, ticket: int | str, symbol: str, sl: float, tp: float | None = None) -> dict[str, Any]:
+        """Move the stop/target on an open MT5 deal by ticket (break-even / trailing)."""
+        self._ensure()
+        params: dict[str, Any] = {"ticket": int(ticket), "symbol": symbol, "sl": float(sl)}
+        if tp is not None:
+            params["tp"] = float(tp)
+        result = self.client.call("order_modify", **params)
+        if result is False or (isinstance(result, dict) and result.get("retcode") not in (None, 0, 10009)):
+            raise AppError(
+                "modify_rejected",
+                f"MetaTrader 5 rejected the stop update for ticket {ticket}.",
+                502,
+                {"result": result},
+            )
+        return {"status": "modified", "environment": self.environment, "ticket": int(ticket), "result": result}
+
     def build_request(self, order: MT5Order, spec: dict[str, Any]) -> dict[str, Any]:
         self._ensure()
         tick = self.client.call("symbol_info_tick", symbol=order.symbol)

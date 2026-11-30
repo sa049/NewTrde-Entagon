@@ -414,49 +414,149 @@ def fetch_history(
     return fetch_mt5_candles(symbol, timeframe, count=min(int(bars_per_year * years), 100_000))
 
 
+def failover_exchanges(platform_id: str) -> list[str]:
+    """Exchanges to try after the platform's own feed failed, in configured order."""
+    settings = get_settings()
+    if platform_id not in CRYPTO_EXCHANGES:
+        return []
+    primary = CRYPTO_EXCHANGES[platform_id]
+    wanted = [e.strip().lower() for e in settings.market_failover_exchanges.split(",") if e.strip()]
+    return [e for e in wanted if e in CRYPTO_EXCHANGES and e != primary]
+
+
+def _with_failover(platform_id: str, load):
+    """Run `load(exchange_id)` on the platform, then on each failover venue.
+
+    Failover only covers missing market data (451 geo-block, outage, empty feed); an invalid
+    timeframe or a missing symbol is raised as it is, because another venue cannot fix it.
+    """
+    primary = CRYPTO_EXCHANGES[platform_id]
+    errors: list[str] = []
+    try:
+        frame = load(primary)
+        frame.attrs["source"] = primary
+        return frame
+    except AppError as exc:
+        if exc.code not in {"market_data_unavailable", "invalid_symbol", "exchange_error"}:
+            raise
+        errors.append(f"{primary}: {exc.code}")
+    for exchange_id in failover_exchanges(platform_id):
+        try:
+            frame = load(exchange_id)
+            frame.attrs["source"] = exchange_id
+            frame.attrs["failover_from"] = primary
+            return frame
+        except AppError as exc:
+            errors.append(f"{exchange_id}: {exc.code}")
+        except Exception as exc:  # noqa: BLE001 - a venue being down must not stop the other
+            errors.append(f"{exchange_id}: {type(exc).__name__}")
+    raise AppError(
+        "market_data_unavailable",
+        f"No market data for {platform_id} from {', '.join([primary, *failover_exchanges(platform_id)])}. "
+        f"Set ENTAGON_MARKET_FAILOVER_EXCHANGES to add a venue. ({'; '.join(errors)})",
+        503,
+    )
+
+
 def fetch_live_candles(
     platform_id: str, symbol: str, timeframe: str, limit: int = 500, market: str = "spot"
 ) -> pd.DataFrame:
-    """Recent candles for inference, from the same market the orders will hit."""
+    """Recent candles for inference, from the same market the orders will hit.
+
+    When the platform's own public feed is blocked (Binance answers HTTP 451 from some ISPs),
+    the same symbol is read from the configured failover venues so the worker keeps trading.
+    """
     if platform_id in CRYPTO_EXCHANGES:
-        return fetch_ccxt_candles(
-            CRYPTO_EXCHANGES[platform_id], symbol, timeframe, limit=limit, market=market
+        return _with_failover(
+            platform_id,
+            lambda exchange_id: fetch_ccxt_candles(
+                exchange_id, symbol, timeframe, limit=limit, market=market
+            ),
         )
     return fetch_mt5_candles(symbol, timeframe, count=limit)
 
 
-def fetch_last_price(platform_id: str, symbol: str, market: str = "spot") -> float:
-    """Last traded price for the worker's mark and the paper broker's fills."""
+def _ccxt_quote(exchange_id: str, symbol: str, market: str) -> dict[str, Any]:
+    try:
+        import ccxt
+    except ImportError as exc:  # pragma: no cover - dependency is declared
+        raise AppError("ccxt_missing", "The ccxt package is not installed.", 500) from exc
+    options: dict[str, Any] = {"enableRateLimit": True, "timeout": 20_000}
+    options["options"] = {"defaultType": "swap" if market != "spot" else "spot"}
+    exchange = getattr(ccxt, exchange_id)(options)
+    try:
+        ticker = exchange.fetch_ticker(symbol)
+    except Exception as exc:  # noqa: BLE001 - ccxt raises many subclasses
+        raise AppError(
+            "market_data_unavailable",
+            f"{exchange_id} has no ticker for {symbol}: {exc}",
+            503,
+            {"exchange": exchange_id, "symbol": symbol},
+        ) from exc
+    finally:
+        close = getattr(exchange, "close", None)
+        if callable(close):
+            close()
+    bid, ask = ticker.get("bid"), ticker.get("ask")
+    last = ticker.get("last") or ticker.get("close") or bid or ask
+    if not last:
+        raise AppError("market_data_unavailable", f"No price for {symbol}.", 503)
+    mid = (float(bid) + float(ask)) / 2 if bid and ask else float(last)
+    spread_pct = (float(ask) - float(bid)) / mid * 100 if bid and ask and mid else None
+    return {
+        "last": float(last),
+        "bid": float(bid) if bid else None,
+        "ask": float(ask) if ask else None,
+        "spread_pct": round(spread_pct, 4) if spread_pct is not None else None,
+        "exchange": exchange_id,
+    }
+
+
+def fetch_quote(platform_id: str, symbol: str, market: str = "spot") -> dict[str, Any]:
+    """Last price plus bid/ask and the spread as a share of mid, with the same failover."""
     if platform_id in CRYPTO_EXCHANGES:
+        primary = CRYPTO_EXCHANGES[platform_id]
+        errors: list[str] = []
         try:
-            import ccxt
-        except ImportError as exc:  # pragma: no cover - dependency is declared
-            raise AppError("ccxt_missing", "The ccxt package is not installed.", 500) from exc
-        exchange_id = CRYPTO_EXCHANGES[platform_id]
-        options: dict[str, Any] = {"enableRateLimit": True, "timeout": 20_000}
-        if market in {"spot", "swap", "future"}:
-            options["options"] = {"defaultType": "swap" if market != "spot" else "spot"}
-        exchange = getattr(ccxt, exchange_id)(options)
-        try:
-            ticker = exchange.fetch_ticker(symbol)
-        except Exception as exc:  # noqa: BLE001 - ccxt raises many subclasses
-            raise AppError(
-                "market_data_unavailable",
-                f"{exchange_id} has no ticker for {symbol}: {exc}",
-                503,
-                {"exchange": exchange_id, "symbol": symbol},
-            ) from exc
-        finally:
-            close = getattr(exchange, "close", None)
-            if callable(close):
-                close()
-        price = ticker.get("last") or ticker.get("close") or ticker.get("bid")
-        if not price:
-            raise AppError("market_data_unavailable", f"No price for {symbol}.", 503)
-        return float(price)
+            return _ccxt_quote(primary, symbol, market)
+        except AppError as exc:
+            if exc.code not in {"market_data_unavailable"}:
+                raise
+            errors.append(f"{primary}: {exc.message}")
+        venues = failover_exchanges(platform_id)
+        for exchange_id in venues:
+            try:
+                quote = _ccxt_quote(exchange_id, symbol, market)
+                quote["failover_from"] = primary
+                return quote
+            except AppError as exc:
+                errors.append(f"{exchange_id}: {exc.message}")
+            except Exception as exc:  # noqa: BLE001 - a venue being down must not stop the other
+                errors.append(f"{exchange_id}: {type(exc).__name__}")
+        raise AppError(
+            "market_data_unavailable",
+            f"No quote for {symbol} from {', '.join([primary, *venues])}. "
+            f"Set ENTAGON_MARKET_FAILOVER_EXCHANGES to add a venue. ({'; '.join(errors)})",
+            503,
+            {"symbol": symbol, "venues": [primary, *venues]},
+        )
     with MT5Client() as client:
         tick = client.call("symbol_info_tick", symbol=symbol)
-        price = (tick.get("last") or tick.get("bid") or tick.get("ask")) if tick else None
-    if not price:
+    if not tick:
         raise AppError("market_data_unavailable", f"MT5 has no tick for {symbol}.", 503)
-    return float(price)
+    bid, ask = tick.get("bid"), tick.get("ask")
+    last = tick.get("last") or bid or ask
+    mid = (float(bid) + float(ask)) / 2 if bid and ask else float(last)
+    spread_pct = (float(ask) - float(bid)) / mid * 100 if bid and ask and mid else None
+    return {
+        "last": float(last),
+        "bid": float(bid) if bid else None,
+        "ask": float(ask) if ask else None,
+        "spread_pct": round(spread_pct, 4) if spread_pct is not None else None,
+        "exchange": "mt5",
+    }
+
+
+def fetch_last_price(platform_id: str, symbol: str, market: str = "spot") -> float:
+    """Last traded price for the worker's mark and the paper broker's fills."""
+    return float(fetch_quote(platform_id, symbol, market)["last"])

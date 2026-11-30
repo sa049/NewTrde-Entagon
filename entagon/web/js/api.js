@@ -43,6 +43,17 @@ export function saveEnvironment(value) {
   localStorage.setItem(ENV_KEY, value);
 }
 
+const MARKET_KEY = "entagon.market";
+
+export function readMarket() {
+  const value = localStorage.getItem(MARKET_KEY);
+  return value === "crypto" || value === "forex" ? value : "all";
+}
+
+export function saveMarket(value) {
+  localStorage.setItem(MARKET_KEY, value);
+}
+
 export class ApiError extends Error {
   constructor(status, payload, { authChallenge = false } = {}) {
     const body = (payload && payload.error) || {};
@@ -132,6 +143,12 @@ export const getPositions = ({ platform_id, environment, status = "open", limit 
 export const getNews = ({ platform_id, source, cursor, limit = 20 } = {}) =>
   api("/news", { query: { platform_id, source, cursor, limit } });
 export const getNewsSources = () => api("/news/sources");
+export const getWorkerStatus = () => api("/worker/status");
+export const getWorkerRuns = (limit = 30) => api("/worker/runs", { query: { limit } });
+export const getFeatures = (signal) => api("/features", { signal });
+export const runWorkerOnce = () => api("/worker/run", { method: "POST" });
+export const marketTest = ({ kind, platform_id, symbol } = {}) =>
+  api("/platforms/market-test", { method: "POST", query: { kind, platform_id, symbol } });
 
 /* ------------------------------------------------------------------ writes */
 export const patchBot = (platformId, patch) =>

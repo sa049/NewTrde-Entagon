@@ -144,6 +144,48 @@ class CryptoExecutor:
             "request": {**request, "sl_price": order.sl_price, "tp_price": order.tp_price},
         }
 
+    def modify(
+        self,
+        *,
+        symbol: str,
+        stop_order_id: str | None,
+        side: str,
+        amount: float,
+        stop_price: float,
+        limit_price: float | None = None,
+        client=None,
+    ) -> dict[str, Any]:
+        """Move the stop on an existing conditional order (break-even / trailing).
+
+        Only venues that expose ``editOrder`` are modified in place; on the others the caller
+        is told plainly instead of stacking a second stop or cancelling protection blindly.
+        """
+        exchange = client or self._exchange()
+        if not (exchange.has or {}).get("editOrder"):
+            raise AppError(
+                "modify_unsupported",
+                f"{self.exchange_id} cannot edit a resting order; the stop stays where it is.",
+                409,
+                {"exchange": self.exchange_id},
+            )
+        if not stop_order_id:
+            raise AppError(
+                "modify_required_id",
+                "The exchange did not return a stop order id, so it cannot be edited.",
+                409,
+            )
+        price = limit_price if limit_price is not None else stop_price
+        params = {"stopPrice": float(exchange.price_to_precision(symbol, stop_price))}
+        try:
+            edited = exchange.edit_order(
+                stop_order_id, symbol, "stop_loss_limit", side, amount, price, params
+            )
+        except Exception as exc:  # noqa: BLE001 - ccxt error tree
+            raise AppError(
+                "modify_rejected", f"{self.exchange_id} rejected the stop update: {exc}", 502
+            ) from exc
+        return {"status": "modified", "exchange": self.exchange_id, "order": edited}
+
     def _protect(self, exchange, order: CryptoOrder, amount: float) -> dict[str, Any]:
         """Attach stop/target. Derivatives use native reduce-only protection orders."""
         close_side = "sell" if order.side == "buy" else "buy"

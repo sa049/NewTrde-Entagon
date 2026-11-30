@@ -18,8 +18,10 @@ const PATHS = {
   arrowDown: '<path d="M12 5v14M6 13l6 6 6-6"/>',
   external: '<path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
   activity: '<path d="M2 12h4l3-8 4 16 3-8h6"/>',
+  play: '<path d="M8 5.5v13l11-6.5z"/>',
   shield: '<path d="M12 3l8 3v6c0 5-3.5 7.6-8 9-4.5-1.4-8-4-8-9V6z"/>',
   lock: '<rect x="4" y="10" width="16" height="11" rx="1"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
 };
 
 const SVG_NS = "http://www.w3.org/2000/svg";

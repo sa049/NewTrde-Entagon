@@ -84,6 +84,7 @@ def bot_out(row: Bot) -> BotOut:
         environment=row.environment,
         enabled=row.enabled,
         ai_enabled=row.ai_enabled,
+        shadow=row.shadow,
         strategy=row.strategy,
         updated_at=row.updated_at,
     )

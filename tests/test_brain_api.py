@@ -215,6 +215,19 @@ def test_low_probability_blocks_execution(client, auth, stubs, monkeypatch):
     assert runs[0]["status"] == "rejected"
 
 
+def test_direction_model_confidence_follows_the_proposed_side(client, auth, stubs, monkeypatch):
+    _fund(client, auth)
+    bearish = dict(ML_RESULT, probability_up=0.30, probability_down=0.70)
+    monkeypatch.setattr(brain_service.ml_engine, "run_prediction", lambda *a, **k: dict(bearish))
+    stubs(Decision(action="BUY", symbol="BTC/USDT", sl_price=102.0, tp_price=108.0,
+                   reason="Bought while the model leaned 70% down."))
+    response = _analyze(client, auth, execute=True)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["executed"] is False
+    assert any("below the" in problem for problem in body["risk_problems"])
+
+
 def test_gated_weak_signal_skips_the_llm_entirely(client, auth, stubs, monkeypatch):
     _fund(client, auth)
     weak = dict(ML_RESULT, probability_up=0.52, probability_down=0.48)
@@ -390,3 +403,117 @@ def test_decision_log_carries_a_prompt_hash(client, auth, stubs):
     run = client.get("/api/v1/brain/runs", headers=auth).json()[0]
     assert len(run["prompt_hash"]) == 64
     assert all(char in "0123456789abcdef" for char in run["prompt_hash"])
+
+
+def test_missing_model_autotrains_then_analyses(client, auth, stubs, monkeypatch):
+    _fund(client, auth)
+    stubs(Decision(action="WAIT", symbol="BTC/USDT", sl_price=0.0, tp_price=0.0, reason="No setup."))
+    predictions = []
+
+    def predict(*_args, **_kwargs):
+        predictions.append(1)
+        if len(predictions) == 1:
+            raise AppError("model_missing", "No trained model for BTC/USDT 1h.", 409)
+        return dict(ML_RESULT)
+
+    trained = []
+    monkeypatch.setattr(brain_service.ml_engine, "run_prediction", predict)
+    monkeypatch.setattr(brain_service.data_fetcher, "fetch_history", lambda *a, **k: _candles(500))
+
+    def train(*_args, **_kwargs):
+        trained.append(1)
+        return {"shipped": True}
+
+    monkeypatch.setattr(brain_service.ml_engine, "train_model", train)
+    brain_service._AUTOTRAIN_FAILED.clear()
+
+    response = _analyze(client, auth)
+
+    assert response.status_code == 200, response.text
+    assert trained == [1]
+    assert len(predictions) == 2
+    assert response.json()["ml"]["probability_up"] == 0.76
+
+
+def test_missing_model_falls_back_to_llm_only(client, auth, stubs, monkeypatch):
+    _fund(client, auth)
+    stub = stubs(Decision(action="WAIT", symbol="BTC/USDT", sl_price=0.0, tp_price=0.0, reason="Standing aside."))
+
+    class LlmOnly(StubBrain):
+        def decide(self, context, limits=None):
+            self.calls += 1
+            assert context["ml"] is None
+            assert limits["min_confidence"] is None
+            return self.decision, LLMResult(
+                text=self.decision.model_dump_json(),
+                provider=self.provider,
+                model=self.model,
+                prompt_tokens=850,
+                completion_tokens=70,
+                cost_usd=0.0002,
+                latency_ms=410,
+            )
+
+    llm_only = LlmOnly(decision=stub.decision)
+    monkeypatch.setattr(brain_service, "_brain", lambda db, user: (llm_only, None))
+
+    def missing(*_args, **_kwargs):
+        raise AppError("model_missing", "No trained model for BTC/USDT 1h.", 409)
+
+    def broken_train(*_args, **_kwargs):
+        raise RuntimeError("exchange down")
+
+    monkeypatch.setattr(brain_service.ml_engine, "run_prediction", missing)
+    monkeypatch.setattr(brain_service.data_fetcher, "fetch_history", lambda *a, **k: _candles(500))
+    monkeypatch.setattr(brain_service.ml_engine, "train_model", broken_train)
+    brain_service._AUTOTRAIN_FAILED.clear()
+
+    response = _analyze(client, auth)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ml"] is None
+    assert "Auto-train" in body["ml_note"]
+    assert llm_only.calls == 1
+    brain_service._AUTOTRAIN_FAILED.clear()
+
+
+def test_forex_open_notional_counts_the_contract_size(client, auth, monkeypatch):
+    from datetime import datetime, timezone
+    from decimal import Decimal
+
+    from sqlalchemy import select
+
+    from entagon.db import get_session_factory
+    from entagon.models import Position, User
+    from entagon.security import hash_token
+
+    token = auth["Authorization"].split()[1]
+    monkeypatch.setattr(
+        brain_service.risk_and_exec,
+        "forex_spec",
+        lambda *args, **kwargs: {"trade_contract_size": 100_000.0},
+    )
+    session = get_session_factory()()
+    try:
+        user = session.scalar(select(User).where(User.token_hash == hash_token(token)))
+        session.add(
+            Position(
+                user_id=user.id,
+                platform_id="exness",
+                environment="live",
+                symbol="EURUSD",
+                side="long",
+                quantity=Decimal("0.10"),
+                entry_price=Decimal("1.10"),
+                mark_price=Decimal("1.10"),
+                opened_at=datetime.now(timezone.utc),
+            )
+        )
+        session.commit()
+        details = brain_service._open_position_details(session, user, "exness", "live")
+    finally:
+        session.close()
+    assert details == [
+        {"symbol": "EURUSD", "side": "buy", "notional": pytest.approx(11_000.0)}
+    ]

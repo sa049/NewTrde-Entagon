@@ -177,3 +177,50 @@ def test_sse_overview_stream(client, auth):
     assert isinstance(payload["platforms"][0], dict)
     assert payload["platforms"][0]["platform_id"] == "binance"
     assert isinstance(payload["generated_at"], str)
+
+
+def test_sentiment_line_caches_for_the_ttl_and_keeps_platforms_apart(client):
+    from datetime import datetime, timedelta, timezone
+
+    from entagon.db import get_session_factory
+    from entagon.models import NewsItem
+
+    news_service._SENTIMENT_CACHE.clear()
+    now = datetime.now(timezone.utc)
+    session = get_session_factory()()
+    try:
+        session.add_all(
+            [
+                NewsItem(
+                    title="Bitcoin rally surges to a record high",
+                    url="https://example.com/btc",
+                    source="Test",
+                    published_at=now - timedelta(hours=1),
+                ),
+                NewsItem(
+                    title="Gold plunges as the dollar crashes",
+                    url="https://example.com/xau",
+                    source="Test",
+                    platform_id="exness",
+                    published_at=now - timedelta(hours=1),
+                ),
+            ]
+        )
+        session.commit()
+
+        first = news_service.sentiment_line(session, "binance", now)
+        assert first["cached"] is False
+        assert first["bullish"] >= 1
+        assert first["headlines"] == 1  # the exness-only headline stays out of a crypto line
+
+        second = news_service.sentiment_line(session, "binance", now)
+        assert second["cached"] is True
+        assert second["score"] == first["score"]
+
+        forex = news_service.sentiment_line(session, "exness", now)
+        assert forex["cached"] is False
+        assert forex["bearish"] >= 1
+        assert forex["headlines"] == 2
+    finally:
+        news_service._SENTIMENT_CACHE.clear()
+        session.close()

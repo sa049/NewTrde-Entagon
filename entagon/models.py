@@ -9,6 +9,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     Numeric,
     String,
     Text,
@@ -101,6 +102,8 @@ class Bot(Base):
     environment: Mapped[str] = mapped_column(String(16), nullable=False, default="paper")
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     ai_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Shadow bot: the brain analyses and records the decision, no order is ever sent.
+    shadow: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     strategy: Mapped[str] = mapped_column(String(60), nullable=False, default="momentum")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
@@ -163,6 +166,9 @@ class Position(Base):
     mark_price: Mapped[Decimal] = mapped_column(MONEY, nullable=False)
     sl_price: Mapped[Decimal | None] = mapped_column(MONEY)
     tp_price: Mapped[Decimal | None] = mapped_column(MONEY)
+    # Stop at entry and ATR at entry: the trailing rule measures profit in initial-risk units.
+    initial_sl_price: Mapped[Decimal | None] = mapped_column(MONEY)
+    atr_at_entry: Mapped[Decimal | None] = mapped_column(MONEY)
     unrealized_pnl: Mapped[Decimal] = mapped_column(MONEY, nullable=False, default=Decimal("0"))
     strategy: Mapped[str] = mapped_column(String(60), nullable=False, default="manual")
     status: Mapped[str] = mapped_column(String(8), nullable=False, default="open")
@@ -200,6 +206,8 @@ class Trade(Base):
     exit_price: Mapped[Decimal] = mapped_column(MONEY, nullable=False)
     realized_pnl: Mapped[Decimal] = mapped_column(MONEY, nullable=False)
     fees: Mapped[Decimal] = mapped_column(MONEY, nullable=False, default=Decimal("0"))
+    # Why the position closed: stop_loss, take_profit, manual, reconciled_missing ...
+    exit_reason: Mapped[str | None] = mapped_column(String(40))
     strategy: Mapped[str] = mapped_column(String(60), nullable=False, default="manual")
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     closed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -408,3 +416,29 @@ class RiskPause(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class WorkerRun(Base):
+    """One pass of the worker loop, kept so the desk can show what the bot did and when.
+
+    Written by `entagon.services.worker.run_once` itself (loop, CLI or the API "run one pass"
+    button), so the history is the worker's own record and not a re-derivation. `summaries`
+    holds one compact row per bot; `errors` is the flat error list of the pass.
+    """
+
+    __tablename__ = "worker_runs"
+    __table_args__ = (Index("ix_worker_runs_started", "started_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    trigger: Mapped[str] = mapped_column(String(16), nullable=False, default="loop")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    bots: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    orders: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    closed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    errors: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    summaries: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)

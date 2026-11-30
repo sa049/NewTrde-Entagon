@@ -102,6 +102,50 @@ def plan(
     )
 
 
+def modify_position(
+    *,
+    kind: str,
+    symbol: str,
+    side: str,
+    ticket: str | None,
+    stop_price: float,
+    limit_price: float | None = None,
+    take_profit: float | None = None,
+    quantity: float = 0.0,
+    environment: str = "paper",
+    platform_id: str | None = None,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+    crypto_market: str = "spot",
+    mt5_client: Any = None,
+) -> dict[str, Any]:
+    """Move broker-side protection to `stop_price`; paper positions have no broker order."""
+    if environment == "paper":
+        return {"status": "paper", "stop_price": stop_price}
+    if kind == CRYPTO:
+        if not platform_id:
+            raise AppError("platform_required", "A crypto stop update needs the exchange id.", 422)
+        executor = CryptoExecutor(
+            exchange_id=platform_id,
+            api_key=api_key,
+            api_secret=api_secret,
+            environment=environment,
+            market=crypto_market,
+        )
+        return executor.modify(
+            symbol=symbol,
+            stop_order_id=ticket,
+            side="sell" if side == "buy" else "buy",
+            amount=quantity,
+            stop_price=stop_price,
+            limit_price=limit_price,
+        )
+    executor = MT5Executor(client=mt5_client, environment=environment)
+    if not ticket:
+        raise AppError("modify_required_id", "The MT5 position has no ticket to modify.", 409)
+    return executor.modify(ticket, symbol, stop_price, take_profit)
+
+
 def execute(
     order: RiskPlan,
     *,

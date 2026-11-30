@@ -60,6 +60,72 @@ FEATURE_COLUMNS = [
 
 OHLCV_COLUMNS = ("open", "high", "low", "close", "volume")
 
+# Bars per step up from the bot's timeframe, used for the higher-timeframe context.
+HIGHER_TIMEFRAMES = {"1h": (("4h", 4), ("1d", 24)), "4h": (("1d", 6),), "1d": (("1w", 7),)}
+
+
+def resample_ohlcv(frame: pd.DataFrame, factor: int) -> pd.DataFrame:
+    """Fold `factor` consecutive bars into one (4 x 1h -> 4h) without looking ahead.
+
+    Bars are grouped by position, so a partially formed group still yields a bar built only
+    from candles that have already closed.
+    """
+    if factor < 2:
+        raise ValueError("factor must be at least 2")
+    if len(frame) < factor:
+        return frame.iloc[0:0].copy()
+    groups = np.arange(len(frame)) // factor
+    grouped = frame.groupby(groups, sort=True)
+    out = pd.DataFrame(
+        {
+            "open": grouped["open"].first(),
+            "high": grouped["high"].max(),
+            "low": grouped["low"].min(),
+            "close": grouped["close"].last(),
+            "volume": grouped["volume"].sum(),
+        }
+    )
+    out.index = frame.index[::factor][: len(out)]
+    return out
+
+
+def higher_timeframe_summary(candles: pd.DataFrame, label: str, factor: int) -> dict[str, object]:
+    """Trend, momentum and volatility of an aggregated frame, for the LLM's context block."""
+    frame = resample_ohlcv(candles, factor)
+    if len(frame) < 60:
+        return {"timeframe": label, "bars": int(len(frame)), "available": False}
+    close, high, low = frame["close"], frame["high"], frame["low"]
+    ema_50 = _ema(close, 50)
+    atr = _atr(high, low, close, 14)
+    rsi = _rsi(close, 14)
+    price = float(close.iloc[-1])
+    window = close.tail(20)
+    span = float(window.max() - window.min())
+    position = (price - float(window.min())) / span if span > 0 else 0.5
+    gap = price / float(ema_50.iloc[-1]) - 1 if float(ema_50.iloc[-1]) else 0.0
+    trend = "up" if gap > 0.003 else ("down" if gap < -0.003 else "sideways")
+    return {
+        "timeframe": label,
+        "available": True,
+        "bars": int(len(frame)),
+        "price": round(price, 8),
+        "trend": trend,
+        "ema_50_gap_pct": round(gap * 100, 3),
+        "rsi_14": round(float(rsi.iloc[-1]), 2),
+        "atr_pct": round(float(atr.iloc[-1]) / price * 100, 3),
+        "position_in_20bar_range": round(position, 3),
+        "range_high_20": round(float(window.max()), 8),
+        "range_low_20": round(float(window.min()), 8),
+    }
+
+
+def higher_timeframes(candles: pd.DataFrame, timeframe: str) -> list[dict[str, object]]:
+    """One summary per higher timeframe defined for `timeframe` (empty when none apply)."""
+    return [
+        higher_timeframe_summary(candles, label, factor)
+        for label, factor in HIGHER_TIMEFRAMES.get(timeframe, ())
+    ]
+
 
 def _ema(close: pd.Series, length: int) -> pd.Series:
     if ta is not None:

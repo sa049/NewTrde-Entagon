@@ -8,12 +8,14 @@ import {
   emptyState,
   errorState,
   eyebrow,
+  fmtAgo,
   fmtClock,
   fmtMoney,
   fmtSigned,
   loadingPanel,
   sectionHead,
   skeletonStats,
+  titleCase,
   tone,
 } from "../ui.js";
 
@@ -44,6 +46,7 @@ export function homeView({ go }) {
   const statHost = el("div");
   const balancesHost = el("div");
   const liveHost = el("div");
+  const botHost = el("div");
   const balancesHead = sectionHead({
     eyebrowText: "HOME / BALANCES",
     title: "Balances by platform",
@@ -54,13 +57,21 @@ export function homeView({ go }) {
     title: "Open trades, tagged by strategy",
     sub: "Filter the tape by symbol. Ticks arrive on the live feed.",
   });
+  const botHead = sectionHead({
+    eyebrowText: "HOME / LIVE BOT",
+    title: "Is the bot running?",
+    sub: "Worker state and the last passes, read-only. Open Worker History for the full record.",
+    actions: btn("Worker history", { size: "sm", variant: "ghost", onClick: () => go("#/worker") }),
+  });
   const balancesSection = el("section", { class: "stack" }, balancesHead, balancesHost);
   const liveSection = el("section", { class: "stack" }, liveHead, liveHost);
+  const botSection = el("section", { class: "stack" }, botHead, botHost);
 
-  root.append(hero, noteHost, statHost, balancesSection, liveSection);
+  root.append(hero, noteHost, statHost, botSection, balancesSection, liveSection);
 
   let overview = null;
   let balances = null;
+  let bot = null;
   let symbol = "all";
   let symbolSignature = "";
 
@@ -117,6 +128,77 @@ export function homeView({ go }) {
             : "Showing the last snapshot; balances and the tape refresh automatically when the stream returns.",
         variant: "warn",
       }),
+    );
+  }
+
+  function paintBot() {
+    if (!bot) {
+      botHost.replaceChildren(
+        emptyState({
+          title: "No worker record yet",
+          body: "Arm a bot under Select Platform, then start the worker — passes appear here.",
+          action: btn("Select a platform", { onClick: () => go("#/platforms") }),
+        }),
+      );
+      return;
+    }
+    const { status, runs } = bot;
+    const state = status.recent ? "Running" : status.enabled_bots ? "Idle" : "No bot armed";
+    const last = status.last_pass;
+    const lastErrors = last ? (last.errors || []).length : 0;
+    botHost.replaceChildren(
+      statsBand([
+        {
+          label: "BOT STATE",
+          value: state,
+          valueClass: status.recent ? "pos" : status.enabled_bots ? "warn" : "muted",
+          meta: last ? `last pass ${fmtAgo(last.started_at)}` : "no pass yet",
+        },
+        { label: "ARMED BOTS", value: String(status.enabled_bots), meta: `${status.ai_bots} on AI EA` },
+        {
+          label: "LAST PASS",
+          value: last ? `${last.orders} order${last.orders === 1 ? "" : "s"}` : "—",
+          valueClass: lastErrors ? "neg" : last && last.orders ? "pos" : "muted",
+          meta: last
+            ? `${lastErrors} error${lastErrors === 1 ? "" : "s"} · ${last.duration_ms} ms`
+            : "run one to start the record",
+        },
+        {
+          label: "NEXT CANDLE",
+          value:
+            status.next_candle_seconds === null || status.next_candle_seconds === undefined
+              ? "—"
+              : `${Math.max(0, Math.round(status.next_candle_seconds))}s`,
+          meta: status.hint,
+        },
+      ]),
+      runs.length
+        ? el(
+            "ul",
+            { class: "pass-detail" },
+            runs.slice(0, 3).map((pass) => {
+              const errors = (pass.errors || []).length;
+              const skipped = (pass.summaries || []).flatMap((row) => row.skipped || []);
+              return el(
+                "li",
+                {},
+                el("span", { class: "tag", text: `${pass.trigger} · ${fmtAgo(pass.started_at)}` }),
+                el("span", {
+                  class: `mono-note${errors ? " neg" : ""}`,
+                  text: [
+                    `${pass.bots} bot${pass.bots === 1 ? "" : "s"}`,
+                    `${pass.orders} order${pass.orders === 1 ? "" : "s"}`,
+                    errors ? `${errors} error${errors === 1 ? "" : "s"}` : null,
+                    skipped[0] ? skipped[0] : null,
+                    ...(pass.errors || []).slice(0, 1).map((error) => `${error.symbol || "pass"}: ${error.message}`),
+                  ]
+                    .filter(Boolean)
+                    .join(" · "),
+                }),
+              );
+            }),
+          )
+        : el("p", { class: "mono-note", text: "No pass recorded yet — start the worker or run one pass." }),
     );
   }
 
@@ -193,6 +275,7 @@ export function homeView({ go }) {
   function paintLoading() {
     noteHost.replaceChildren();
     statHost.replaceChildren(skeletonStats(4));
+    botHost.replaceChildren(loadingPanel("Reading the bot state"));
     balancesHost.replaceChildren(loadingPanel("Reading balances"));
     liveHost.replaceChildren(loadingPanel("Reading the tape"));
   }
@@ -200,6 +283,7 @@ export function homeView({ go }) {
   function paintError(error) {
     noteHost.replaceChildren();
     statHost.replaceChildren();
+    botHost.replaceChildren();
     balancesHost.replaceChildren();
     liveHost.replaceChildren(errorState(error, load));
   }
@@ -209,15 +293,20 @@ export function homeView({ go }) {
   async function load() {
     paintLoading();
     try {
-      const [nextOverview, nextBalances] = await Promise.all([
+      const [nextOverview, nextBalances, nextBot] = await Promise.all([
         api.getOverview(queryEnv, controller.signal),
         api.getBalances(queryEnv, controller.signal),
+        Promise.all([api.getWorkerStatus(), api.getWorkerRuns(3)])
+          .then(([status, runs]) => ({ status, runs }))
+          .catch(() => null),
       ]);
       overview = nextOverview;
       balances = nextBalances;
+      bot = nextBot;
       store.set({ overview: nextOverview });
       paintStats();
       paintNote();
+      paintBot();
       paintBalances();
       paintLive();
     } catch (error) {

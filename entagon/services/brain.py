@@ -8,18 +8,30 @@ gate can downgrade the trade to a no-op.
 from __future__ import annotations
 
 import hashlib
+import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
+import pandas as pd
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from entagon.config import get_settings
 from entagon.errors import AppError
-from entagon.ml import data_fetcher, indicators, llm_brain, ml_engine, risk, risk_and_exec, risk_manager
+from entagon.ml import (
+    data_fetcher,
+    indicators,
+    llm_brain,
+    ml_engine,
+    portfolio,
+    risk,
+    risk_and_exec,
+    risk_manager,
+)
 from entagon.ml.llm_brain import LLMBrain, build_system_prompt, build_user_message, normalize_provider
-from entagon.services import notifier, trade_history
+from entagon.services import notifier, news as news_service, strategies, trade_history
 from entagon.models import (
     Balance,
     BrainRun,
@@ -59,6 +71,63 @@ def _credential(db: Session, user: User, platform_id: str, environment: str) -> 
 
 # Fail at import if the frozen guardrail block was weakened.
 risk_manager.assert_intact()
+
+
+# A symbol whose auto-train failed is not retried on every pass; wait this long first.
+_AUTOTRAIN_RETRY = timedelta(hours=6)
+_AUTOTRAIN_FAILED: dict[tuple[str, str], datetime] = {}
+# One scheduled retrain attempt per symbol per day, whatever its outcome.
+_RETRAIN_ATTEMPTED: dict[tuple[str, str, Any], datetime] = {}
+
+
+def _frame_atr(frame: pd.DataFrame) -> float:
+    return strategies.atr_value(frame)
+
+
+def _ml_or_autotrain(
+    db: Session, user: User, platform: Platform, symbol: str, timeframe: str, frame: pd.DataFrame
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Prediction for this candle, training the model first when the symbol has none.
+
+    Returns `(None, note)` when no model can be trained: the pass then runs LLM-only instead of
+    failing, so a fresh install with keys set still analyses every candle.
+    """
+    try:
+        result = ml_engine.run_prediction(db, symbol, timeframe, frame, user_id=user.id)
+        note = _maybe_retrain(db, user, platform, symbol, timeframe)
+        return result, note
+    except AppError as exc:
+        if exc.code not in {"model_missing", "model_file_missing"}:
+            raise
+        reason = exc.message
+    settings = get_settings()
+    key = (symbol, timeframe)
+    now = datetime.now(timezone.utc)
+    failed_at = _AUTOTRAIN_FAILED.get(key)
+    if not settings.ml_auto_train or (failed_at and now - failed_at < _AUTOTRAIN_RETRY):
+        return None, f"ML model not available ({reason}); decision is LLM-only this pass."
+    try:
+        history = data_fetcher.fetch_history(
+            platform.id, symbol, timeframe, years=settings.ml_history_years
+        )
+        ml_engine.train_model(
+            history,
+            symbol,
+            timeframe,
+            db=db,
+            user_id=user.id,
+            persist=True,
+            enforce_gate=True,
+        )
+        result = ml_engine.run_prediction(db, symbol, timeframe, frame, user_id=user.id)
+    except AppError as exc:
+        _AUTOTRAIN_FAILED[key] = now
+        return None, f"Auto-train for {symbol} {timeframe} did not ship a model ({exc.message}); decision is LLM-only this pass."
+    except Exception as exc:  # noqa: BLE001 - a failed training must not stop the pass
+        _AUTOTRAIN_FAILED[key] = now
+        return None, f"Auto-train for {symbol} {timeframe} failed ({str(exc)[:200]}); decision is LLM-only this pass."
+    _AUTOTRAIN_FAILED.pop(key, None)
+    return result, f"Trained a fresh model for {symbol} {timeframe} from exchange history."
 
 
 def _account_snapshot(db: Session, user: User, platform_id: str, environment: str) -> dict[str, Any]:
@@ -105,6 +174,171 @@ def _account_snapshot(db: Session, user: User, platform_id: str, environment: st
     }
 
 
+def _maybe_retrain(
+    db: Session, user: User, platform: Platform, symbol: str, timeframe: str
+) -> str | None:
+    """Weekly refresh: retrain a shipped model that is older than `ml_retrain_days`.
+
+    Best effort and once per day per symbol: a failed retrain keeps the model that is already
+    serving, so the pass never loses its brain because a download was blocked.
+    """
+    settings = get_settings()
+    if settings.ml_retrain_days <= 0:
+        return None
+    key = (symbol, timeframe, user.id)
+    now = datetime.now(timezone.utc)
+    attempted = _RETRAIN_ATTEMPTED.get(key)
+    if attempted and now - attempted < timedelta(days=1):
+        return None
+    try:
+        artifact = ml_engine.load_artifact(db, symbol, timeframe, user_id=user.id)
+    except AppError:
+        return None
+    trained_at = artifact.trained_at
+    if isinstance(trained_at, str):
+        try:
+            trained_at = datetime.fromisoformat(trained_at)
+        except ValueError:
+            return None
+    if trained_at.tzinfo is None:
+        trained_at = trained_at.replace(tzinfo=timezone.utc)
+    age = now - trained_at
+    if age < timedelta(days=settings.ml_retrain_days):
+        return None
+    _RETRAIN_ATTEMPTED[key] = now
+    try:
+        history = data_fetcher.fetch_history(
+            platform.id, symbol, timeframe, years=settings.ml_history_years
+        )
+        report = ml_engine.train_model(
+            history, symbol, timeframe, db=db, user_id=user.id, persist=True, enforce_gate=True
+        )
+    except AppError as exc:
+        return f"Scheduled retrain for {symbol} {timeframe} kept the current model ({exc.code})."
+    except Exception as exc:  # noqa: BLE001 - a refresh must not stop the pass
+        return f"Scheduled retrain for {symbol} {timeframe} failed ({str(exc)[:160]})."
+    auc = report.metrics.get("holdout", {}).get("auc")
+    return f"Retrained {symbol} {timeframe} after {age.days} days; out-of-sample AUC {auc}."
+
+
+def loss_cooldown(
+    db: Session, user: User, symbol: str, environment: str, now: datetime | None = None
+) -> datetime | None:
+    """End of the block when the last `cooldown_losses` closes on `symbol` were all losses."""
+    settings = get_settings()
+    if settings.cooldown_losses <= 0 or settings.cooldown_hours <= 0:
+        return None
+    rows = list(
+        db.scalars(
+            select(Trade)
+            .where(
+                Trade.user_id == user.id,
+                Trade.environment == environment,
+                Trade.symbol == symbol,
+            )
+            .order_by(Trade.closed_at.desc())
+            .limit(settings.cooldown_losses)
+        )
+    )
+    if len(rows) < settings.cooldown_losses:
+        return None
+    if any(float(trade.realized_pnl) >= 0 for trade in rows):
+        return None
+    last_close = rows[0].closed_at
+    if last_close.tzinfo is None:
+        last_close = last_close.replace(tzinfo=timezone.utc)
+    until = last_close + timedelta(hours=settings.cooldown_hours)
+    current = now or datetime.now(timezone.utc)
+    return until if until > current else None
+
+
+def _contract_size(platform: Platform, symbol: str, environment: str) -> float:
+    """Base units per lot on a funded MT5 account; paper forex is booked in units already."""
+    if platform.kind != "forex" or environment == "paper":
+        return 1.0
+    try:
+        spec = risk_and_exec.forex_spec(symbol, environment=environment)
+    except Exception:  # noqa: BLE001 - an unreachable terminal must not stop the pass
+        return 1.0
+    return float(spec.get("trade_contract_size") or 1.0)
+
+
+def _open_position_details(
+    db: Session, user: User, platform_id: str, environment: str
+) -> list[dict[str, Any]]:
+    platform = db.get(Platform, platform_id)
+    rows = db.scalars(
+        select(Position).where(
+            Position.user_id == user.id,
+            Position.platform_id == platform_id,
+            Position.environment == environment,
+            Position.status == "open",
+        )
+    )
+    details = []
+    for row in rows:
+        contract = _contract_size(platform, row.symbol, environment) if platform else 1.0
+        details.append(
+            {
+                "symbol": row.symbol,
+                "side": "buy" if row.side == "long" else "sell",
+                "notional": float(row.entry_price) * float(row.quantity) * contract,
+            }
+        )
+    return details
+
+
+_SERIES_TTL = 900.0
+_SERIES_CACHE: dict[tuple[str, str, str], tuple[float, list[float] | None]] = {}
+
+
+def _candle_series(platform: Platform, symbol: str, timeframe: str) -> list[float] | None:
+    """Closes for the correlation check, cached 15 minutes; None when the feed is unavailable."""
+    import time as _time
+
+    key = (platform.id, symbol, timeframe)
+    cached = _SERIES_CACHE.get(key)
+    now = _time.monotonic()
+    if cached and now - cached[0] < _SERIES_TTL:
+        return cached[1]
+    try:
+        frame = data_fetcher.fetch_live_candles(
+            platform.id, symbol, timeframe, limit=120, market=get_settings().crypto_market
+        )
+        series = [float(v) for v in frame["close"].tolist()][-120:]
+    except (AppError, KeyError):
+        series = None
+    _SERIES_CACHE[key] = (now, series)
+    return series
+
+
+def _equity_curve(
+    db: Session, user: User, platform_id: str, environment: str, current_equity: float
+) -> list[float]:
+    """Equity path rebuilt from the last closed trades, ending at the current equity."""
+    closed = list(
+        db.scalars(
+            select(Trade)
+            .where(
+                Trade.user_id == user.id,
+                Trade.platform_id == platform_id,
+                Trade.environment == environment,
+            )
+            .order_by(Trade.closed_at.desc())
+            .limit(portfolio.CURVE_WINDOW)
+        )
+    )
+    pnls = [float(trade.realized_pnl) for trade in reversed(closed)]
+    curve: list[float] = []
+    running = current_equity
+    for pnl in reversed(pnls):
+        curve.append(round(running, 2))
+        running -= pnl
+    curve.reverse()
+    curve.append(current_equity)
+    return curve
+
+
 def _news_context(db: Session, platform: Platform, limit: int = 6) -> list[dict[str, Any]]:
     since = datetime.now(timezone.utc) - timedelta(hours=48)
     rows = db.scalars(
@@ -134,6 +368,7 @@ def _brain(db: Session, user: User) -> tuple[LLMBrain, UserSettings]:
         # No key for the stored provider but another one is exported: the stored model id
         # belongs to the old provider, so let the client pick its own default.
         brain = LLMBrain(provider=brain.provider, api_key=api_key)
+    brain.fallbacks = llm_brain.build_fallbacks(get_settings(), brain.provider)
     return brain, settings_row
 
 
@@ -304,7 +539,7 @@ def analyze(
             f"Only {len(frame)} candles arrived for {symbol} {timeframe}; needs 300+.",
             503,
         )
-    ml_result = ml_engine.run_prediction(db, symbol, timeframe, frame, user_id=user.id)
+    ml_result, ml_note = _ml_or_autotrain(db, user, platform, symbol, timeframe, frame)
     account = _account_snapshot(db, user, platform_id, environment)
     account["open_same_symbol"] = [
         position["side"]
@@ -316,23 +551,34 @@ def analyze(
     account["paused_until"] = pause.paused_until.isoformat() if pause else None
     if pause is not None and execute:
         raise pause_error(pause)
-    atr = float(ml_result["features"]["atr_pct"]) * float(ml_result["close"])
+    if ml_result is not None:
+        close = float(ml_result["close"])
+        atr = float(ml_result["features"]["atr_pct"]) * close
+        ml_context = {
+            "horizon_bars": ml_result["horizon"],
+            "label_kind": ml_result.get("label_kind", "direction"),
+            "probability_up": ml_result["probability_up"],
+            "probability_down": ml_result["probability_down"],
+            "probability_tradeable": ml_result.get("probability_tradeable"),
+            "model_version": ml_result["model_version"],
+            "model_metrics": ml_result["model_metrics"],
+            "indicators": ml_result["features"],
+        }
+    else:
+        close = float(frame["close"].iloc[-1])
+        atr = _frame_atr(frame)
+        ml_context = None
+        # No probability exists without a model, so the confidence floor has nothing to check.
+        limits = replace(limits, min_confidence=None)
 
     context = {
         "symbol": symbol,
         "platform": platform.id,
         "asset_class": platform.kind,
         "timeframe": timeframe,
-        "entry_price": ml_result["close"],
+        "entry_price": close,
         "atr_14": round(atr, 8),
-        "ml": {
-            "horizon_bars": ml_result["horizon"],
-            "probability_up": ml_result["probability_up"],
-            "probability_down": ml_result["probability_down"],
-            "model_version": ml_result["model_version"],
-            "model_metrics": ml_result["model_metrics"],
-            "indicators": ml_result["features"],
-        },
+        "ml": ml_context,
         "account": {
             "equity": account["equity"],
             "free_margin": account["free"],
@@ -344,12 +590,27 @@ def analyze(
         },
         "limits": limits.as_prompt_values(),
         "news": _news_context(db, platform),
+        "news_sentiment": news_service.sentiment_line(db, platform.id),
+        "higher_timeframes": indicators.higher_timeframes(frame, timeframe),
         "structure": indicators.support_resistance(frame),
         "recent_closes": [round(float(value), 8) for value in frame["close"].tail(12)],
+        "notes": [ml_note] if ml_note else [],
     }
 
     brain = brain or _brain(db, user)[0]
-    probability = max(float(ml_result["probability_up"]), float(ml_result["probability_down"]))
+    # `probability` is the model's "is there anything to trade here" score and gates the LLM.
+    # A regime model answers that directly; a direction model answers per side, so its score is
+    # the larger of the two. The risk gate below needs the probability of the side actually
+    # proposed, so a direction model passes no `confidence` and lets the gate read probability_up.
+    confidence: float | None = None
+    if ml_result is not None:
+        probability = float(ml_result.get("probability_tradeable") or max(
+            float(ml_result["probability_up"]), float(ml_result["probability_down"] or 0)
+        ))
+        if ml_result.get("label_kind") == "regime":
+            confidence = probability
+    else:
+        probability = 0.5
     if gate and limits.min_confidence is not None and probability < limits.min_confidence:
         decision = llm_brain.Decision(
             action="WAIT",
@@ -357,7 +618,7 @@ def analyze(
             sl_price=0.0,
             tp_price=0.0,
             reason=(
-                f"P(direction)={probability:.2f} is below the {limits.min_confidence:.2f} floor: "
+                f"P(tradeable)={probability:.2f} is below the {limits.min_confidence:.2f} floor: "
                 "sideways market, no LLM call spent."
             ),
         )
@@ -439,15 +700,60 @@ def analyze(
     problems = risk.validate_decision(
         decision,
         symbol=symbol,
-        price=float(ml_result["close"]),
+        price=close,
         atr=atr,
-        probability_up=float(ml_result["probability_up"]),
+        probability_up=float(ml_result["probability_up"]) if ml_result is not None else 0.5,
+        confidence=confidence,
         equity=account["equity"],
         open_positions=account["open_positions"],
         open_same_symbol=account["open_same_symbol"],
         realized_today=account["realized_today"],
         limits=limits,
     )
+    if decision.action != "WAIT":
+        cooldown_until = loss_cooldown(db, user, symbol, environment)
+        if cooldown_until is not None:
+            problems.append(
+                f"cooldown_active: the last {get_settings().cooldown_losses} closes on {symbol} "
+                f"were losses; new entries until {cooldown_until.isoformat()}."
+            )
+        limits_now = get_settings()
+        open_details = _open_position_details(db, user, platform.id, environment)
+        side = "buy" if decision.action == "BUY" else "sell"
+        candidate_series = [float(v) for v in frame["close"].tolist()][-120:]
+        series_by_symbol = {
+            str(row["symbol"]): _candle_series(platform, str(row["symbol"]), timeframe)
+            for row in open_details
+        }
+        problems.extend(
+            portfolio.correlation_problems(
+                symbol,
+                side,
+                open_details,
+                candidate_series,
+                {k: v for k, v in series_by_symbol.items() if v},
+                limits_now.max_correlation,
+            )
+        )
+        estimated_qty = float(
+            risk.position_size(
+                account["equity"], limits.risk_per_trade_pct, close, float(decision.sl_price)
+            )
+        )
+        problems.extend(
+            portfolio.exposure_problems(
+                side,
+                estimated_qty * close,
+                account["equity"],
+                open_details,
+                limits_now.max_directional_exposure,
+            )
+        )
+    throttle, throttle_note = portfolio.throttle_factor(
+        _equity_curve(db, user, platform.id, environment, account["equity"]),
+        get_settings().equity_throttle_drawdown_pct,
+    )
+    exec_risk_pct = limits.risk_per_trade_pct * throttle
     run = _store_run(
         db,
         **base,
@@ -477,11 +783,13 @@ def analyze(
             symbol=symbol,
             strategy=strategy,
             decision=decision,
-            price=float(ml_result["close"]),
+            price=close,
             equity=account["equity"],
             limits=limits,
             timeframe=timeframe,
             currency=account["currency"],
+            atr=atr,
+            risk_pct=exec_risk_pct,
         )
         run.executed = True
         run.order = order
@@ -493,8 +801,10 @@ def analyze(
         "timeframe": timeframe,
         "environment": environment,
         "ml": ml_result,
+        "ml_note": ml_note,
         "decision": decision.model_dump(),
         "risk_problems": problems,
+        "risk_throttle": {"factor": throttle, "note": throttle_note},
         "executed": bool(run.executed),
         "order": order,
         "usage": {
@@ -505,6 +815,7 @@ def analyze(
             "cost_usd": result.cost_usd,
             "latency_ms": result.latency_ms,
             "attempts": result.attempts,
+            "note": result.note,
         },
         "account": {
             "equity": account["equity"],
@@ -532,12 +843,23 @@ def _execute(
     limits: risk.RiskLimits,
     timeframe: str | None = None,
     currency: str | None = None,
+    atr: float | None = None,
+    risk_pct: float | None = None,
 ) -> dict[str, Any]:
     """Guardrails -> sizing -> exchange (with attached SL/TP) -> position row -> ledger -> report."""
     # Defence in depth: re-check the hard rules at the moment of execution.
     pause = active_pause(db, user, platform.id, environment)
     if pause is not None:
         raise pause_error(pause)
+    if environment != "paper" and get_settings().max_spread_pct > 0:
+        quote = data_fetcher.fetch_quote(
+            platform.id, symbol, market=get_settings().crypto_market if platform.kind == "crypto" else "spot"
+        )
+        problems = portfolio.spread_problem(
+            quote.get("spread_pct"), get_settings().max_spread_pct, symbol
+        )
+        if problems:
+            raise AppError("spread_too_wide", problems[0], 409, quote)
     kind = risk_and_exec.market_kind(platform.kind)
     spec = None
     if kind == risk_and_exec.FOREX and environment != "paper":
@@ -548,7 +870,7 @@ def _execute(
         decision=decision,
         price=price,
         equity=equity,
-        risk_pct=limits.risk_per_trade_pct,
+        risk_pct=risk_pct if risk_pct is not None else limits.risk_per_trade_pct,
         spec=spec,
     )
     side, quantity = order_plan.side, order_plan.quantity
@@ -611,6 +933,8 @@ def _execute(
         mark_price=Decimal(str(fill_price)),
         sl_price=Decimal(str(decision.sl_price)),
         tp_price=Decimal(str(decision.tp_price)),
+        initial_sl_price=Decimal(str(decision.sl_price)),
+        atr_at_entry=Decimal(str(atr)) if atr else None,
         unrealized_pnl=Decimal("0"),
         strategy=strategy,
         status="open",

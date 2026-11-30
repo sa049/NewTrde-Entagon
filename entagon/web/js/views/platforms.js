@@ -1,5 +1,5 @@
 import * as api from "../api.js";
-import { btn, chip, describeError, el, emptyState, errorState, fmtMoney, fmtSigned, loadingPanel, sectionHead, switchControl, tone } from "../ui.js";
+import { btn, chip, describeError, el, emptyState, errorState, fmtMoney, fmtSigned, loadingPanel, sectionHead, segmented, switchControl, tone } from "../ui.js";
 import { store } from "../store.js";
 
 const STRATEGIES = [
@@ -8,6 +8,12 @@ const STRATEGIES = [
   { value: "breakout", label: "Breakout" },
   { value: "ai_discretionary", label: "AI discretionary" },
   { value: "manual", label: "Manual" },
+];
+
+const MARKET_OPTIONS = [
+  { value: "all", label: "All markets" },
+  { value: "crypto", label: "Crypto" },
+  { value: "forex", label: "Forex" },
 ];
 
 function todayIso() {
@@ -24,14 +30,68 @@ export function platformsView({ go }) {
     sub: "Arm the bot on one venue or all of them. AI EA needs an AI key saved in Settings.",
     actions: btn("Refresh", { size: "sm", iconName: "refresh", onClick: () => load() }),
   });
+  const marketBar = el("div", { class: "row", style: { flexWrap: "wrap", gap: "10px", alignItems: "center" } });
+  const testResult = el("span", { class: "mono-note", "aria-live": "polite" });
   const host = el("div");
-  root.append(head, host);
+  root.append(head, marketBar, host);
 
   let platforms = [];
   let bots = new Map();
   let overview = null;
   let summaryRows = [];
+  let testing = false;
   const queryEnv = store.environment === "all" ? undefined : store.environment;
+
+  function marketLabel(value) {
+    if (value === "crypto") return "Crypto";
+    if (value === "forex") return "Forex";
+    return "both markets";
+  }
+
+  async function checkFeed() {
+    if (testing) return;
+    const kind = store.market === "forex" ? "forex" : "crypto";
+    testing = true;
+    testResult.removeAttribute("data-tone");
+    testResult.textContent = `Checking the ${kind} feed…`;
+    try {
+      const result = await api.marketTest({ kind });
+      testResult.setAttribute("data-tone", result.ok ? "good" : "bad");
+      testResult.textContent = result.ok
+        ? `${marketLabel(result.kind)} feed OK · ${result.symbol} ${result.price} · ${result.latency_ms} ms`
+        : `${marketLabel(result.kind)} feed failed · ${result.symbol} · ${result.error}`;
+    } catch (error) {
+      testResult.setAttribute("data-tone", "bad");
+      testResult.textContent = describeError(error);
+    } finally {
+      testing = false;
+    }
+  }
+
+  function paintMarketBar() {
+    marketBar.replaceChildren(
+      el(
+        "div",
+        { class: "row", style: { gap: "10px", alignItems: "center" } },
+        el("span", { class: "mono-note", text: "Market" }),
+        segmented(MARKET_OPTIONS, store.market, (value) => {
+          if (value === store.market) return;
+          store.set({ market: value });
+          api.saveMarket(value);
+          testResult.textContent = "";
+          paintMarketBar();
+          paint();
+        }, "Market kind"),
+      ),
+      btn(store.market === "forex" ? "Test forex feed" : "Test crypto feed", {
+        size: "sm",
+        variant: "ghost",
+        iconName: "activity",
+        onClick: checkFeed,
+      }),
+      testResult,
+    );
+  }
 
   function dailyFor(platformId) {
     const rows = summaryRows.filter((row) => row.platform_id === platformId);
@@ -57,12 +117,35 @@ export function platformsView({ go }) {
       return;
     }
 
+    const shown = store.market === "all" ? platforms : platforms.filter((platform) => platform.kind === store.market);
+    if (!shown.length) {
+      host.replaceChildren(
+        emptyState({
+          title: `No ${marketLabel(store.market)} platform enabled`,
+          body: "This catalogue has no venue of that kind. Show both markets to pick another one.",
+          action: btn("Show all markets", {
+            onClick: () => {
+              store.set({ market: "all" });
+              api.saveMarket("all");
+              paintMarketBar();
+              paint();
+            },
+          }),
+        }),
+      );
+      return;
+    }
+
     host.replaceChildren(
       el("div", { class: "stack" }, [
+        el("p", {
+          class: "mono-note",
+          text: `${shown.length} of ${platforms.length} platforms · ${marketLabel(store.market)}`,
+        }),
         el(
           "div",
           { class: "platform-grid" },
-          platforms.map((platform) => card(platform)),
+          shown.map((platform) => card(platform)),
         ),
       ]),
     );
@@ -79,6 +162,7 @@ export function platformsView({ go }) {
     const today = dailyFor(platform.id);
 
     const errorHost = el("div");
+    const feedNote = el("span", { class: "mono-note", "aria-live": "polite" });
     const switches = el(
       "div",
       { class: "stack stack--tight" },
@@ -112,6 +196,25 @@ export function platformsView({ go }) {
           label: bot.ai_enabled ? "On" : "Off",
           checked: bot.ai_enabled,
           onChange: (checked) => patch(platform, { ai_enabled: checked }),
+        }),
+      ),
+      el(
+        "div",
+        { class: "control-row" },
+        el(
+          "div",
+          { class: "control-row__label" },
+          el("span", { class: "control-row__title", text: "Shadow" }),
+          el("span", {
+            class: "control-row__hint",
+            text: "Decisions are logged and graded, but no orders reach the venue",
+          }),
+        ),
+        switchControl({
+          id: `shadow-${platform.id}`,
+          label: bot.shadow ? "On" : "Off",
+          checked: Boolean(bot.shadow),
+          onChange: (checked) => patch(platform, { shadow: checked }),
         }),
       ),
       el(
@@ -199,6 +302,7 @@ export function platformsView({ go }) {
         "footer",
         { class: "row", style: { borderTop: "1px solid var(--border)", paddingTop: "12px" } },
         btn("Trade history", { size: "sm", onClick: () => go(`#/p/${platform.id}`) }),
+        btn("Test feed", { size: "sm", variant: "ghost", iconName: "activity", onClick: () => testFeed(platform, feedNote) }),
         platform.docs_url
           ? el("a", { href: platform.docs_url, target: "_blank", rel: "noreferrer noopener", class: "mono-note", text: "API docs ↗" })
           : null,
@@ -208,12 +312,39 @@ export function platformsView({ go }) {
           `${(platform.credentials || []).length} key${(platform.credentials || []).length === 1 ? "" : "s"} stored`,
         ),
       ),
+      feedNote,
     );
+  }
+
+  async function testFeed(platform, note) {
+    if (note.dataset.busy === "1") return;
+    note.dataset.busy = "1";
+    note.removeAttribute("data-tone");
+    note.textContent = `Probing the ${platform.kind} feed (${platform.name})…`;
+    try {
+      const result = await api.marketTest({ platform_id: platform.id });
+      note.setAttribute("data-tone", result.ok ? "good" : "bad");
+      note.textContent = result.ok
+        ? `${platform.name} feed OK · ${result.symbol} ${result.price} · ${result.latency_ms} ms`
+        : `${platform.name} feed failed · ${result.symbol} · ${result.error}`;
+    } catch (error) {
+      note.setAttribute("data-tone", "bad");
+      note.textContent = describeError(error);
+    } finally {
+      note.dataset.busy = "0";
+    }
   }
 
   async function patch(platform, payload) {
     const previous = { ...(bots.get(platform.id) || {}) };
-    const focusId = payload.enabled !== undefined ? `bot-${platform.id}` : payload.ai_enabled !== undefined ? `ai-${platform.id}` : null;
+    const focusId =
+      payload.enabled !== undefined
+        ? `bot-${platform.id}`
+        : payload.ai_enabled !== undefined
+          ? `ai-${platform.id}`
+          : payload.shadow !== undefined
+            ? `shadow-${platform.id}`
+            : null;
     try {
       const updated = await api.patchBot(platform.id, payload);
       bots.set(platform.id, updated);
@@ -224,7 +355,9 @@ export function platformsView({ go }) {
           ? `Bot ${updated.enabled ? "armed" : "disarmed"} on ${platform.name}`
           : payload.ai_enabled !== undefined
             ? `AI EA ${updated.ai_enabled ? "on" : "off"} on ${platform.name}`
-            : `Saved on ${platform.name}`;
+            : payload.shadow !== undefined
+              ? `Shadow ${updated.shadow ? "on" : "off"} on ${platform.name}`
+              : `Saved on ${platform.name}`;
       window.dispatchEvent(new CustomEvent("entagon:toast", { detail: { message: label } }));
       if (payload.enabled !== undefined) {
         store.set({ bots: [...bots.values()] });
@@ -248,6 +381,7 @@ export function platformsView({ go }) {
 
   async function load() {
     host.replaceChildren(loadingPanel("Reading platform switches"));
+    paintMarketBar();
     try {
       const [platformList, botList, overviewRow, summary] = await Promise.all([
         api.getPlatforms(),

@@ -155,13 +155,12 @@ export function settingsView({ go, onSignOut }) {
     /* Chips instead of a native select: the popup a select opens swallows the
        keystroke that picks a provider, so the first interaction now commits. */
     const providerSelect = segmented(
-      PROVIDERS.map((provider) => ({ value: provider.value, label: provider.label })),
+      PROVIDERS.map((provider) => ({ value: provider.value, label: provider.label.toUpperCase() })),
       currentProvider,
       chooseProvider,
       "Provider",
     );
     providerSelect.id = "ai-provider";
-    providerSelect.tabIndex = -1;
     providerSelect.addEventListener("keydown", (event) => {
       if (event.key.length !== 1 || event.metaKey || event.ctrlKey || event.altKey) return;
       const match = PROVIDERS.find((provider) => provider.label.toLowerCase().startsWith(event.key.toLowerCase()));
@@ -396,7 +395,7 @@ export function settingsView({ go, onSignOut }) {
             "div",
             { class: "platform-card__meta" },
             chip(platform.kind === "crypto" ? "Crypto" : "Forex"),
-            platform.supports_testnet ? chip("Testnet", "testnet") : chip("Live + paper"),
+            platform.supports_testnet ? chip("Testnet ready", "testnet") : chip("Live + paper"),
           ),
         ),
       ),

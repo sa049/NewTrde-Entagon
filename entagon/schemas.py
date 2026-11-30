@@ -319,6 +319,7 @@ class BotOut(BaseModel):
     environment: Environment
     enabled: bool
     ai_enabled: bool
+    shadow: bool = False
     strategy: str
     updated_at: datetime | None = None
 
@@ -326,6 +327,7 @@ class BotOut(BaseModel):
 class BotPatch(StrictModel):
     enabled: bool | None = None
     ai_enabled: bool | None = None
+    shadow: bool | None = None
     strategy: Strategy | None = None
     environment: Environment | None = None
 
@@ -375,7 +377,8 @@ class BrainAnalyzeOut(BaseModel):
     symbol: str
     timeframe: str
     environment: Environment
-    ml: dict
+    ml: dict | None = None
+    ml_note: str | None = None
     decision: BrainDecisionOut
     risk_problems: list[str]
     executed: bool
@@ -449,7 +452,7 @@ class BrainRunOut(BaseModel):
     action: str | None
     status: str
     error: str | None
-    ml: dict
+    ml: dict | None = None
     response: dict
     prompt_tokens: int
     completion_tokens: int
@@ -470,3 +473,60 @@ class StrategyOut(BaseModel):
     tp_atr: float
     uses_llm: bool
     symbols: dict[str, list[str]]
+
+
+class MarketTestOut(BaseModel):
+    """Result of one real market-data probe against a platform's public feed."""
+
+    platform_id: str
+    kind: Literal["crypto", "forex"]
+    symbol: str
+    ok: bool
+    price: float | None = None
+    latency_ms: int
+    checked_at: datetime
+    error: str | None = None
+
+
+class WorkerPassOut(BaseModel):
+    id: str
+    trigger: str
+    started_at: datetime
+    finished_at: datetime
+    duration_ms: int
+    bots: int
+    orders: int
+    closed: int
+    errors: list[dict] = []
+    summaries: list[dict] = []
+
+
+class FeatureOut(BaseModel):
+    key: str
+    label: str
+    group: str
+    on: bool
+    detail: str
+    hint: str
+    where: str | None = None
+    link: str | None = None
+
+
+class FeaturesOut(BaseModel):
+    on_count: int
+    off_count: int
+    items: list[FeatureOut]
+    generated_at: datetime
+
+
+class WorkerStatusOut(BaseModel):
+    """Whether the worker is producing passes, and what it will look at next."""
+
+    last_pass: WorkerPassOut | None = None
+    last_pass_age_seconds: float | None = None
+    recent: bool
+    enabled_bots: int
+    ai_bots: int
+    next_candle_seconds: float | None = None
+    interval: int
+    hint: str

@@ -221,6 +221,7 @@ def test_worker_uses_the_configured_crypto_market(client, auth, monkeypatch):
         min_risk_reward=1.5,
         max_open_positions=3,
         ml_min_confidence=0.6,
+        reconcile_on_pass=False,
     )
     monkeypatch.setattr(worker, "get_settings", lambda: settings)
     seen: dict[str, list[str]] = {"price": [], "candles": []}
@@ -307,3 +308,48 @@ def test_worker_spends_one_decision_per_candle(client, auth, monkeypatch):
         assert len(calls) == 4  # a new candle opened: decide again
         wait = worker._seconds_to_next_candle(session)
         assert wait is not None and 0.0 <= wait <= 3600.0  # an hourly bot's next boundary
+
+
+def test_paused_account_skips_symbols_instead_of_erroring(client, auth, monkeypatch):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    fund = client.put(
+        "/api/v1/balances",
+        headers=auth,
+        json=[{"platform_id": "binance", "environment": "paper", "currency": "USDT", "free": 1000}],
+    )
+    assert fund.status_code == 200, fund.text
+    _enable_bot(client, auth)
+
+    until = datetime.now(timezone.utc) + timedelta(hours=6)
+    monkeypatch.setattr(
+        worker.brain_service,
+        "active_pause",
+        lambda *args, **kwargs: SimpleNamespace(paused_until=until),
+    )
+
+    def no_candles(*args, **kwargs):
+        raise AssertionError("a paused account must not analyse candles")
+
+    with _bot_session(auth) as (session, user):
+        bot = session.scalar(
+            select(Bot).where(Bot.user_id == user.id, Bot.platform_id == "binance")
+        )
+        summary = worker.run_bot(
+            session, bot, price_source=lambda symbol: 101.0, candle_source=no_candles
+        )
+
+    assert summary["errors"] == []
+    assert summary["orders"] == 0
+    assert len(summary["skipped"]) == 2
+    assert all("paused until" in line for line in summary["skipped"])
+
+
+def test_shadow_mode_is_settable_and_reported(client, auth):
+    patched = client.patch("/api/v1/bots/binance", headers=auth, json={"shadow": True})
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["shadow"] is True
+    listed = client.get("/api/v1/bots", headers=auth).json()
+    row = next(bot for bot in listed if bot["platform_id"] == "binance")
+    assert row["shadow"] is True

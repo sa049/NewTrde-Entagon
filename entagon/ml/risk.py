@@ -109,8 +109,13 @@ def validate_decision(
     open_same_symbol: list[str],
     realized_today: float,
     limits: RiskLimits,
+    confidence: float | None = None,
 ) -> list[str]:
-    """Return the list of blocking problems; empty means the trade may proceed."""
+    """Return the list of blocking problems; empty means the trade may proceed.
+
+    ``confidence`` is the model's confidence in a tradable setup (a regime model answers for
+    both sides); when omitted the confidence is read off ``probability_up`` as before.
+    """
     problems: list[str] = []
     if decision.action == "WAIT":
         if decision.sl_price or decision.tp_price:
@@ -129,10 +134,12 @@ def validate_decision(
         return problems + guard
 
     direction = DIRECTION[decision.action]
-    probability = probability_up if direction > 0 else 1 - probability_up
+    probability = (
+        confidence if confidence is not None else (probability_up if direction > 0 else 1 - probability_up)
+    )
     if limits.min_confidence is not None and probability < limits.min_confidence:
         problems.append(
-            f"ML probability for {decision.action} is {probability:.2f}, below the "
+            f"ML confidence for {decision.action} is {probability:.2f}, below the "
             f"{limits.min_confidence:.2f} floor."
         )
 

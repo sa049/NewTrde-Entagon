@@ -9,10 +9,11 @@ and returned with its usage so `services/brain.py` can store a full trace.
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from entagon.config import Settings, get_settings
 from entagon.errors import AppError
 
-PROMPT_VERSION = "risk-manager-v2"
+PROMPT_VERSION = "risk-manager-v3"
 PROMPT_PATH = Path(__file__).parent / "prompts" / "risk_manager.md"
 
 OPENAI_URL = "https://api.openai.com/v1/chat/completions"
@@ -138,6 +139,8 @@ class LLMResult:
     latency_ms: int = 0
     attempts: int = 1
     raw: dict[str, Any] = field(default_factory=dict)
+    # Set when a fallback provider answered: which one, and why the primary was skipped.
+    note: str | None = None
 
 
 def prompt_template() -> str:
@@ -224,12 +227,14 @@ class LLMBrain:
         base_url: str | None = None,
         settings: Settings | None = None,
         transport: httpx.BaseTransport | None = None,
+        fallbacks: list[LLMBrain] | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.provider = resolve_provider(provider, api_key, self.settings)
         self.model = model or self.settings.llm_model or DEFAULT_MODEL.get(self.provider, "gpt-4o-mini")
         self.api_key = api_key or self.settings.llm_api_key or self._env_key()
         self.base_url = base_url or self.settings.llm_base_url
+        self.fallbacks = fallbacks or []
         self._transport = transport
         if not self.api_key:
             env_name = PROVIDER_ENV_KEY.get(self.provider, "ENTAGON_LLM_API_KEY")
@@ -397,6 +402,48 @@ class LLMBrain:
     def decide(self, context: dict[str, Any], limits: dict[str, Any] | None = None) -> tuple[Decision, LLMResult]:
         system = build_system_prompt(limits)
         user = build_user_message(context)
-        result = self.complete(system, user)
+        try:
+            result = self.complete(system, user)
+        except AppError as exc:
+            if not self.fallbacks or exc.code in {"llm_missing_key", "llm_bad_key"}:
+                raise
+            failures = [f"{self.provider}: {exc.code}"]
+            for fallback in self.fallbacks:
+                try:
+                    result = fallback.complete(system, user)
+                    fallback_note = (
+                        f"primary {self.provider} failed ({exc.code}); "
+                        f"answered by {fallback.provider}"
+                    )
+                    return parse_decision(result.text), replace(result, note=fallback_note)
+                except AppError as fallback_exc:
+                    failures.append(f"{fallback.provider}: {fallback_exc.code}")
+            raise AppError(
+                "llm_all_providers_failed",
+                "Every configured model provider failed: " + ", ".join(failures) + ".",
+                503,
+            ) from exc
         decision = parse_decision(result.text)
         return decision, result
+
+
+def build_fallbacks(
+    settings: Settings, primary: str, transport: httpx.BaseTransport | None = None
+) -> list[LLMBrain]:
+    """One cheap client per other provider whose key is in the environment.
+
+    Provider failover only uses keys the operator already exported for the agent - the encrypted
+    per-user key belongs to the primary provider and is not copied to another vendor.
+    """
+    wanted = [p.strip().lower() for p in settings.llm_fallback_providers.split(",") if p.strip()]
+    clients: list[LLMBrain] = []
+    for provider in wanted:
+        if provider == primary or provider not in DEFAULT_MODEL:
+            continue
+        key = os.environ.get(PROVIDER_ENV_KEY.get(provider, ""), "")
+        if not key:
+            continue
+        clients.append(
+            LLMBrain(provider=provider, api_key=key, settings=settings, transport=transport)
+        )
+    return clients

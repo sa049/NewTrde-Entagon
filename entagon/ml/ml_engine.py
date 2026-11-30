@@ -26,7 +26,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from entagon.config import get_settings
@@ -89,11 +89,23 @@ class TrainingReport:
 
 
 def make_dataset(
-    candles: pd.DataFrame, horizon: int = 5, feature_version: str = FEATURE_VERSION
+    candles: pd.DataFrame,
+    horizon: int = 5,
+    feature_version: str = FEATURE_VERSION,
+    label_kind: str = "direction",
+    regime_multiple: float = 1.0,
 ) -> pd.DataFrame:
-    """Feature frame plus a forward-looking label; the last `horizon` rows are dropped."""
+    """Feature frame plus a forward-looking label; the last `horizon` rows are dropped.
+
+    ``direction`` labels a bar 1 when the close h bars later is above the close now. ``regime``
+    labels it 1 when the move over that window - up or down - is at least ``regime_multiple``
+    ATRs, i.e. a tradeable move happened. The second question is the one the features can
+    actually answer; direction on 1h crypto sits at chance level.
+    """
     if horizon < 1:
         raise AppError("invalid_horizon", "horizon must be at least 1 candle.", 422)
+    if label_kind not in ("direction", "regime"):
+        raise AppError("invalid_label", "label_kind must be direction or regime.", 422)
     features = clean_feature_frame(build_feature_frame(candles))
     if features.empty:
         raise AppError(
@@ -103,11 +115,17 @@ def make_dataset(
         )
     forward = features["close"].shift(-horizon)
     dataset = features.copy()
-    dataset["label"] = (forward > dataset["close"]).astype("float")
+    if label_kind == "regime":
+        move = (forward / dataset["close"] - 1).abs()
+        threshold = dataset["atr_pct"] * regime_multiple
+        dataset["label"] = (move >= threshold).astype("float")
+    else:
+        dataset["label"] = (forward > dataset["close"]).astype("float")
     dataset.loc[forward.isna(), "label"] = np.nan
     dataset = dataset.dropna(subset=["label"])
     dataset.attrs["feature_version"] = feature_version
     dataset.attrs["horizon"] = horizon
+    dataset.attrs["label_kind"] = label_kind
     return dataset
 
 
@@ -201,14 +219,21 @@ def train_model(
     user_id=None,
     train_fraction: float | None = None,
     enforce_gate: bool = False,
+    label_kind: str | None = None,
 ) -> TrainingReport:
     settings = get_settings()
     horizon = horizon or settings.ml_horizon
+    label_kind = label_kind or settings.ml_label
     train_fraction = settings.ml_train_fraction if train_fraction is None else train_fraction
     if not 0.5 <= train_fraction <= 0.95:
         raise AppError("invalid_train_fraction", "train_fraction must be between 0.5 and 0.95.", 422)
     params = {**DEFAULT_PARAMS, **(params or {})}
-    dataset = make_dataset(candles, horizon=horizon)
+    dataset = make_dataset(
+        candles,
+        horizon=horizon,
+        label_kind=label_kind,
+        regime_multiple=settings.ml_regime_atr_multiple,
+    )
     if len(dataset) < settings.ml_min_rows:
         raise AppError(
             "not_enough_data",
@@ -294,6 +319,7 @@ def train_model(
             "fold_mean_accuracy": round(float(np.nanmean([fold["accuracy"] for fold in folds])), 4) if folds else None,
             "walk_forward_folds": len(folds),
             "threshold": settings.ml_min_confidence,
+            "label_kind": label_kind,
         },
         folds=folds,
         model_version=digest,
@@ -342,6 +368,7 @@ def train_model(
                         "trained_at": report.trained_at,
                         "train_fraction": train_fraction,
                         "accepted": accepted,
+                        "label_kind": label_kind,
                         "metrics": report.metrics,
                     },
                     handle,
@@ -366,8 +393,11 @@ def train_model(
 
 
 def load_artifact(db: Session, symbol: str, timeframe: str, user_id=None) -> ModelArtifact:
+    # `BTC/USDT` and `BTCUSDT` name the same market; both forms must find one model.
+    bare = symbol.replace("/", "").replace("-", "").replace("_", "").upper()
     statement = select(ModelArtifact).where(
-        ModelArtifact.symbol == symbol, ModelArtifact.timeframe == timeframe
+        func.upper(func.replace(func.replace(ModelArtifact.symbol, "/", ""), "-", "")) == bare,
+        ModelArtifact.timeframe == timeframe,
     )
     if user_id is not None:
         statement = statement.where(ModelArtifact.user_id == user_id)
@@ -388,17 +418,32 @@ def load_artifact(db: Session, symbol: str, timeframe: str, user_id=None) -> Mod
     return row
 
 
-def predict(model: Any, candles: pd.DataFrame, features: list[str]) -> dict[str, Any]:
-    """Probability of an up move over the next `horizon` candles, from the latest bar."""
+def predict(
+    model: Any, candles: pd.DataFrame, features: list[str], label_kind: str = "direction"
+) -> dict[str, Any]:
+    """Probability of the trained label on the latest bar.
+
+    ``direction`` models answer "will the close be higher in h bars"; their positive class is
+    up. ``regime`` models answer "will a move of at least one ATR happen in h bars"; both
+    sides are governed by that same probability, exposed as ``probability_tradeable``.
+    """
     frame = clean_feature_frame(build_feature_frame(candles))
     if frame.empty:
         raise AppError("not_enough_data", "Not enough candles for inference (need 250+).", 422)
     latest = frame.iloc[-1]
     vector = latest[features].to_numpy(dtype="float64").reshape(1, -1)
     probability_up = float(model.predict_proba(vector)[0, 1])
+    if label_kind == "regime":
+        probability_down = None
+        probability_tradeable = probability_up
+    else:
+        probability_down = 1 - probability_up
+        probability_tradeable = max(probability_up, probability_down)
     return {
+        "label_kind": label_kind,
         "probability_up": round(probability_up, 4),
-        "probability_down": round(1 - probability_up, 4),
+        "probability_down": round(probability_down, 4) if probability_down is not None else None,
+        "probability_tradeable": round(probability_tradeable, 4),
         "bar_time": str(frame.index[-1]),
         "close": float(latest["close"]),
         "features": {
@@ -421,7 +466,9 @@ def run_prediction(db: Session, symbol: str, timeframe: str, candles: pd.DataFra
     artifact = load_artifact(db, symbol, timeframe, user_id=user_id)
     with Path(artifact.path).open("rb") as handle:
         bundle = pickle.load(handle)
-    result = predict(bundle["model"], candles, bundle["features"])
+    result = predict(
+        bundle["model"], candles, bundle["features"], label_kind=bundle.get("label_kind", "direction")
+    )
     result.update(
         {
             "model_version": artifact.version,

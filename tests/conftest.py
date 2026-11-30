@@ -33,7 +33,7 @@ from entagon.security import hash_token, new_token  # noqa: E402
 CLEARED_TABLES = (
     "users, credentials, bots, balances, positions, trades, "
     "news_items, user_settings, idempotency_keys, market_prices, "
-    "order_records, brain_runs, model_artifacts, risk_pauses"
+    "order_records, brain_runs, model_artifacts, risk_pauses, worker_runs"
 )
 
 

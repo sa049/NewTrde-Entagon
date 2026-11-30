@@ -2,6 +2,7 @@ import * as api from "./js/api.js";
 import { icon } from "./js/icons.js";
 import { store } from "./js/store.js";
 import { btn, el, segmented, toast } from "./js/ui.js";
+import { featuresView } from "./js/views/features.js";
 import { homeView } from "./js/views/home.js";
 import { loginView } from "./js/views/login.js";
 import { newsView } from "./js/views/news.js";
@@ -9,12 +10,15 @@ import { platformDetailView } from "./js/views/platform.js";
 import { platformsView } from "./js/views/platforms.js";
 import { settingsView } from "./js/views/settings.js";
 import { summaryView } from "./js/views/summary.js";
+import { workerView } from "./js/views/worker.js";
 
 const NAV = [
   { key: "home", hash: "#/", label: "Home", title: "Home", icon: "home" },
-  { key: "platforms", hash: "#/platforms", label: "Select Platform", title: "Select Platform", icon: "grid" },
+  { key: "platforms", hash: "#/platforms", label: "Select Platform", short: "Platforms", title: "Select Platform", icon: "grid" },
+  { key: "worker", hash: "#/worker", label: "Worker", title: "Worker History", icon: "refresh" },
   { key: "summary", hash: "#/summary", label: "Summary", title: "Daily / Monthly Summary", icon: "chart" },
   { key: "news", hash: "#/news", label: "News", title: "News", icon: "news" },
+  { key: "features", hash: "#/features", label: "Features", title: "Features", icon: "check" },
   { key: "settings", hash: "#/settings", label: "Settings", title: "Settings", icon: "sliders" },
 ];
 
@@ -64,10 +68,14 @@ function renderRoute({ focus = false } = {}) {
       current = platformDetailView({ platformId: route.param, go });
     } else if (route.head === "platforms") {
       current = platformsView({ go });
+    } else if (route.head === "worker") {
+      current = workerView({ go });
     } else if (route.head === "summary") {
       current = summaryView({ go });
     } else if (route.head === "news") {
       current = newsView({ go });
+    } else if (route.head === "features") {
+      current = featuresView({ go });
     } else if (route.head === "settings") {
       current = settingsView({ go, onSignOut: api.isAuthRequired() ? signOut : null });
     } else {
@@ -204,10 +212,23 @@ function buildShell() {
   const tabbar = el(
     "nav",
     { class: "tabbar", "aria-label": "Primary" },
-    NAV.map((item) => el("a", { class: "tab", href: item.hash, dataset: { route: item.key } }, icon(item.icon, 18), el("span", { text: item.label }))),
+    NAV.map((item) => el("a", { class: "tab", href: item.hash, dataset: { route: item.key } }, icon(item.icon, 18), el("span", { text: item.short || item.label }))),
   );
 
   const node = el("div", { class: "app" }, rail, el("div", { class: "workspace" }, topbar, main), tabbar);
+
+  // Below 1181px the rail is hidden and the tabbar takes over: drop the rail so the same
+  // links do not exist twice in the page (hidden duplicates confuse readers and tests).
+  const railQuery = window.matchMedia("(min-width: 1181px)");
+  function syncRail() {
+    if (railQuery.matches) {
+      if (rail.parentNode !== node) node.insertBefore(rail, node.firstChild);
+    } else if (rail.parentNode) {
+      rail.remove();
+    }
+  }
+  railQuery.addEventListener("change", syncRail);
+  syncRail();
 
   function paintEnv() {
     envHost.replaceChildren(
@@ -317,6 +338,7 @@ window.addEventListener("entagon:toast", (event) => {
 });
 
 store.environment = api.readEnvironment();
+store.market = api.readMarket();
 appRoot.replaceChildren();
 await api.loadAuthMode();
 

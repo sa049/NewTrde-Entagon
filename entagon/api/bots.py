@@ -84,6 +84,8 @@ def update_bot(
 
     bot.enabled = enabled
     bot.ai_enabled = ai_enabled
+    if payload.shadow is not None:
+        bot.shadow = payload.shadow
     if payload.strategy is not None:
         strategies.get(payload.strategy)  # validates against the registry, not just the Literal
         bot.strategy = payload.strategy

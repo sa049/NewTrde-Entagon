@@ -74,7 +74,9 @@ def test_labels_are_forward_looking():
 
 def test_training_persists_scores_and_predicts(tmp_path, monkeypatch):
     candles = make_candles(2600)
-    settings = Settings(model_dir=str(tmp_path), ml_min_rows=500, ml_horizon=5)
+    settings = Settings(
+        model_dir=str(tmp_path), ml_min_rows=500, ml_horizon=5, ml_label="direction"
+    )
     monkeypatch.setattr(ml_engine, "get_settings", lambda: settings)
     report = ml_engine.train_model(
         candles,
@@ -373,7 +375,9 @@ def test_gate_refuses_a_model_that_does_not_beat_the_baseline(tmp_path, monkeypa
 
 
 def test_passing_model_is_saved_as_model_ai_pkl(tmp_path, monkeypatch):
-    settings = Settings(model_dir=str(tmp_path), ml_min_rows=500, ml_horizon=5)
+    settings = Settings(
+        model_dir=str(tmp_path), ml_min_rows=500, ml_horizon=5, ml_label="direction"
+    )
     monkeypatch.setattr(ml_engine, "get_settings", lambda: settings)
     monkeypatch.setattr(
         ml_engine,
@@ -437,3 +441,20 @@ def test_structure_reports_nearest_swings_around_the_price():
     assert len(support) <= 3 and len(resistance) <= 3
     short = indicators.support_resistance(frame.tail(4))
     assert short["nearest_support"] is None and short["nearest_resistance"] is None
+
+
+def test_quote_failure_names_every_venue_it_tried(monkeypatch):
+    monkeypatch.setattr(data_fetcher, "CRYPTO_EXCHANGES", {"binance": "binance", "bybit": "bybit"})
+
+    def blocked(exchange_id, symbol, market="spot"):
+        raise AppError("market_data_unavailable", f"{exchange_id} blocked", 503)
+
+    monkeypatch.setattr(data_fetcher, "_ccxt_quote", blocked)
+
+    with pytest.raises(AppError) as caught:
+        data_fetcher.fetch_quote("binance", "BTC/USDT")
+
+    assert caught.value.code == "market_data_unavailable"
+    assert "binance blocked" in caught.value.message
+    assert "bybit blocked" in caught.value.message
+    assert caught.value.details["venues"] == ["binance", "bybit"]

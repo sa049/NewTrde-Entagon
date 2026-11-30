@@ -55,6 +55,25 @@ class Settings(BaseSettings):
     ml_train_fraction: float = 0.80
     # A model is only shipped when its out-of-sample AUC clears this floor.
     ml_gate_min_auc: float = 0.50
+    # On the first analysis of a symbol with no model, pull history and train one in place.
+    ml_auto_train: bool = True
+    # Years of public history the auto-train pulls.
+    ml_history_years: float = 3.0
+    # What the shipped model predicts: "direction" (close up in h bars) or "regime" (a move
+    # larger than the ATR multiple happens at all). Regime is the default because a direction
+    # label on 1h crypto sits at chance level (AUC ~0.51) and never clears the gate.
+    ml_label: str = "regime"
+    # A forward move counts as a tradeable regime when it beats ATR by this multiple.
+    ml_regime_atr_multiple: float = 1.0
+    # Retrain a shipped model when it is older than this many days (0 turns the schedule off).
+    ml_retrain_days: float = 7.0
+
+    # ---------------------------------------------------------------- market data
+    # Comma separated ccxt exchanges tried in order when the platform's own data feed fails
+    # (HTTP 451 geo-block, outage). "auto" uses bybit then kraken for crypto.
+    market_failover_exchanges: str = "bybit,kraken"
+    # Refuse a market order when the bid/ask spread is wider than this share of mid price.
+    max_spread_pct: float = 0.15
 
     # ---------------------------------------------------------------- MT5 bridge
     mt5_bridge_url: str | None = None
@@ -75,6 +94,9 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.2
     # Prices per million tokens, used for the cost column of every trace.
     llm_price_json: str = ""
+    # Comma separated providers tried in order when the primary keeps failing (429 quota,
+    # outage). Only providers whose API key is exported in this process are used.
+    llm_fallback_providers: str = "openai,anthropic,gemini"
 
     # ---------------------------------------------------------------- execution
     # Analyse-only unless the caller explicitly asks to execute.
@@ -85,6 +107,27 @@ class Settings(BaseSettings):
     # "spot" for cash accounts, "swap" for perpetual futures (needed to short).
     crypto_market: str = "spot"
     daily_loss_limit_pct: float = 3.0
+    # Move the stop to break-even once price has run this many initial-risk units (R).
+    breakeven_at_r: float = 1.0
+    # After that, trail the stop this many ATRs behind price (ATR is frozen at entry).
+    trail_atr_multiple: float = 2.0
+    # Start trailing only after this many R of profit.
+    trail_start_r: float = 1.5
+    # Stop opening new positions on a symbol after this many losing closes in a row ...
+    cooldown_losses: int = 2
+    # ... for this many hours.
+    cooldown_hours: float = 6.0
+    # Cap the absolute notional of same-direction exposure at this multiple of equity.
+    max_directional_exposure: float = 2.0
+    # Reject a new position when its return correlation with an open same-side one is this high.
+    max_correlation: float = 0.8
+    # Halve risk per trade while the account equity curve is below its own moving average
+    # by more than this percentage (0 turns the throttle off).
+    equity_throttle_drawdown_pct: float = 5.0
+    # Compare broker positions with the book at the start of every pass.
+    reconcile_on_pass: bool = True
+    # Close book rows the broker does not report (position closed manually outside Entagon).
+    reconcile_close_missing: bool = False
 
     # ---------------------------------------------------------------- reporting
     # Telegram report of every fill; both values are needed, otherwise sending is skipped.

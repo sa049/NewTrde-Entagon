@@ -13,9 +13,14 @@ dependencies = [
     "cryptography>=42",
     "typer>=0.12",
     "httpx>=0.27",
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "ccxt>=4.2",
 ]
 
 [project.optional-dependencies]
+# Training and backtests (`entagon brain train`); the server itself runs without these.
+ml = ["xgboost>=2.0", "scikit-learn>=1.4", "pandas-ta>=0.3"]
 dev = ["pytest>=8", "email-validator>=2"]
 
 [project.scripts]

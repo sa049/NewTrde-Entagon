@@ -301,7 +301,10 @@ function signOut() {
 
 /* ------------------------------------------------------------------ boot */
 window.addEventListener("hashchange", () => {
-  if (shell) renderRoute({ focus: true });
+  if (shell) {
+    window.scrollTo({ top: 0 });
+    renderRoute({ focus: true });
+  }
 });
 
 window.addEventListener("entagon:unauthorized", () => {

@@ -58,7 +58,10 @@ echo.
 echo Entagon is starting at %URL%
 echo Close the "Entagon server" window to stop it.
 start "Entagon server" ".venv\Scripts\entagon.exe" serve --host 0.0.0.0 --port %PORT%
-timeout /t 4 >nul
+timeout /t 3 >nul
+echo Starting the trading worker - it only trades platforms you have armed.
+start "Entagon worker" ".venv\Scripts\entagon.exe" worker --interval 60
+timeout /t 2 >nul
 start "" "%URL%"
 exit /b 0
 

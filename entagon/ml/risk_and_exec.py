@@ -70,6 +70,13 @@ def plan(
     )
     if guard:
         raise AppError("stop_loss_required", " ".join(guard), 422)
+    if equity <= 0:
+        raise AppError(
+            "no_balance",
+            f"No balance is recorded for {symbol}, so there is nothing to size a position "
+            "against. Record a starting balance for this platform and environment first.",
+            409,
+        )
     side = decision_side(decision)
     broker: dict[str, Any] = {}
     if kind == FOREX and spec:
